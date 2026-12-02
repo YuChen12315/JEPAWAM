@@ -83,7 +83,6 @@ def main(opt):
     old_dir = opt.logs
     config = yaml.safe_load(open(opt.config, 'r'))
     img_size = config['data']['img_size']
-    tac_size = config['data']['tac_size']
     img_mean, img_std = config['data']['img_mean'], config['data']['img_std']
     
     dataset_dir = config['data']['data_dir']
@@ -139,13 +138,6 @@ def main(opt):
             std=img_std),
         ])
     
-    tac_train_transform = transforms.Compose(
-        [
-            transforms.Resize(tac_size),
-            transforms.ToImage(),
-            transforms.ToDtype(torch.float32, scale=True),
-        ]
-    )
     val_transform = transforms.Compose([
         transforms.Resize(img_size),
         transforms.ToImage(),
@@ -154,15 +146,8 @@ def main(opt):
             mean=img_mean, 
             std=img_std),
     ])
-    tac_val_transform = transforms.Compose(
-        [
-            transforms.Resize(tac_size),
-            transforms.ToImage(),
-            transforms.ToDtype(torch.float32, scale=True),
-        ]
-    )
-    train_dataset = Deco200LeRobotDataset(data_dir=dataset_dir, train=True, transform=train_transform, tac_transform=tac_train_transform, **config)
-    val_dataset = Deco200LeRobotDataset(data_dir=dataset_dir, train=False, transform=val_transform, tac_transform=tac_val_transform, **config)
+    train_dataset = Deco200LeRobotDataset(data_dir=dataset_dir, train=True, transform=train_transform, **config)
+    val_dataset = Deco200LeRobotDataset(data_dir=dataset_dir, train=False, transform=val_transform, **config)
 
 
     train_sampler = make_task_balanced_train_sampler(

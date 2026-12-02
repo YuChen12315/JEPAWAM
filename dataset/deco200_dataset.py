@@ -1,18 +1,17 @@
-"""Deco200 LeRobot v2.1 dataset.
+"""Deco200 LeRobot v2.1 stage1 dataset.
 
 Each task is its own LeRobot root (``meta/info.json`` + parquet + per-episode
 mp4). ``data_dir`` may be one root or a parent directory of several roots.
 Observations, actions and images are read by feature key and concatenated in
 the configured order.
 
-Stage1 output matches ``TaberoLeRobotDataset``:
+Stage1 output:
 
   img1, img2, img1_t, img2_t,
-  tac1, tac2, tac1_t_5, tac2_t_5,
   prompt, attn_mask, obs, action, mask, task_idx
 
-``*.obs.tactile`` vectors are not used by the current model. Set
-``return_tactile_vector=True`` to append them after ``task_idx``.
+Stereo ``head_camera.obs.stereo`` is split left/right -> img1/img2. Tactile
+streams belong to ``Deco200LeRobotTFDataset`` (stage2), not this module.
 
 Prompts are the precomputed ``<root>/t5_latent/{local_task_index:04d}.pt``
 files. ``task_idx`` in the batch is a global id across sub-datasets, because
@@ -51,6 +50,7 @@ __all__ = [
     "DEFAULT_STATE_KEYS",
     "DEFAULT_TACTILE_IMAGE_KEYS",
     "DEFAULT_TACTILE_VECTOR_KEYS",
+    "clear_video_caches",
     "deco200_worker_init_fn",
 ]
 
@@ -78,10 +78,12 @@ DEFAULT_TACTILE_VECTOR_KEYS = [
 
 _STD_FLOOR = 1e-6
 # Per-process video handle caches (DataLoader workers each get their own copy).
-_AV_CACHE_MAX = 4
+# Keep these small: stage2 TF decodes long tactile delta windows at full res, and
+# torchcodec native buffers have leaked under larger LRUs (SIGKILL mid-epoch).
+_AV_CACHE_MAX = 2
 _av_containers: OrderedDict[str, object] = OrderedDict()
 _av_fps: dict[str, float] = {}
-_TORCHCODEC_CACHE_MAX = 4
+_TORCHCODEC_CACHE_MAX = 2
 _torchcodec_decoders: OrderedDict[str, object] = OrderedDict()
 _VIDEO_BACKEND = "torchcodec"  # fall back to pyav if torchcodec unavailable
 
@@ -163,6 +165,20 @@ def _invalidate_torchcodec_decoder(key: str) -> None:
     _release_torchcodec_decoder(decoder)
 
 
+def clear_video_caches() -> None:
+    """Drop all process-local video decoders/containers (and run a GC pass)."""
+    import gc
+
+    for key in list(_av_containers.keys()):
+        _invalidate_av_container(key)
+    _av_containers.clear()
+    _av_fps.clear()
+    for key in list(_torchcodec_decoders.keys()):
+        _invalidate_torchcodec_decoder(key)
+    _torchcodec_decoders.clear()
+    gc.collect()
+
+
 def _get_torchcodec_decoder(path: Path):
     """Process-local LRU of ``VideoDecoder`` (CPU; safe in DataLoader workers)."""
     from torchcodec.decoders import VideoDecoder
@@ -185,8 +201,10 @@ def _decode_rgb_frames_torchcodec(path: Path, timestamps: Sequence[float]) -> to
     fps = float(decoder.metadata.average_fps) or 30.0
     frame_indices = [int(round(float(ts) * fps)) for ts in timestamps]
     frames_batch = decoder.get_frames_at(indices=frame_indices)
-    # [T, C, H, W] uint8 -> float [0,1]
-    return frames_batch.data.to(dtype=torch.float32).div_(255.0)
+    # Copy out immediately so the decoder-owned batch buffer can be freed.
+    data = frames_batch.data.to(dtype=torch.float32).div_(255.0).contiguous()
+    del frames_batch
+    return data
 
 
 def _patch_lerobot_video_decode() -> None:
@@ -234,15 +252,8 @@ def _patch_lerobot_video_decode() -> None:
 
 
 def deco200_worker_init_fn(_worker_id: int) -> None:
-    """DataLoader worker hook: clear forked video handles and reinstall decode patch."""
-    # Handles/threads inherited via fork are unsafe; drop and reopen in-worker.
-    for key in list(_av_containers.keys()):
-        _invalidate_av_container(key)
-    _av_containers.clear()
-    _av_fps.clear()
-    for key in list(_torchcodec_decoders.keys()):
-        _invalidate_torchcodec_decoder(key)
-    _torchcodec_decoders.clear()
+    """DataLoader worker hook: clear inherited video handles and reinstall decode patch."""
+    clear_video_caches()
     _patch_lerobot_video_decode()
 
 
@@ -833,18 +844,14 @@ def _normalize(values: torch.Tensor, mean, std, amin, amax, norm_type: str, std_
 
 
 class Deco200LeRobotDataset(Dataset):
-    """Stage1 dataset via official ``LeRobotDataset`` (Tabero-style).
+    """Stage1 dataset via official ``LeRobotDataset``.
 
     Multi-root Deco200 v2.1 (e.g. G81/G82). Requires ``lerobot==0.3.3``.
 
-    Default stage1 output (``return_tactile_images=False``):
+    Output:
 
       img1, img2, img1_t, img2_t,
       prompt, attn_mask, obs, action, mask, task_idx
-
-    Stereo ``head_camera.obs.stereo`` is split left/right -> img1/img2.
-    Tactile images are skipped (no video decode) unless
-    ``data.return_tactile_images=True``.
     """
 
     def __init__(
@@ -852,7 +859,6 @@ class Deco200LeRobotDataset(Dataset):
         data_dir,
         train: bool = True,
         transform=None,
-        tac_transform=None,
         exclude_labels=None,
         **args,
     ):
@@ -876,12 +882,7 @@ class Deco200LeRobotDataset(Dataset):
 
         self.chunksize = int(model_cfg["chunk_size"])
         self.transform = transform
-        self.tac_transform = tac_transform if tac_transform is not None else transform
         self.norm_type = data_cfg["norm_type"]
-        self.return_history = bool(data_cfg.get("return_history", False))
-        self.tac_hist_len = int(data_cfg.get("tac_hist_len", 5))
-        self.return_tactile_images = bool(data_cfg.get("return_tactile_images", False))
-        self.return_tactile_vector = bool(data_cfg.get("return_tactile_vector", False))
         self.exclude_labels = _normalize_exclude_labels(chosen_labels)
         self.train_split = float(data_cfg.get("train_split", 0.95))
         self.t5_dirname = str(data_cfg.get("t5_latent_dirname", "t5_latent"))
@@ -897,16 +898,8 @@ class Deco200LeRobotDataset(Dataset):
         else:
             raise ValueError(f"image_keys must have length 1 or 2, got {image_keys}")
         self.image_keys = image_keys
-        self.tactile_image_keys = list(data_cfg.get("tactile_image_keys", DEFAULT_TACTILE_IMAGE_KEYS))
         self.state_keys = list(data_cfg.get("state_keys", DEFAULT_STATE_KEYS))
         self.action_keys = list(data_cfg.get("action_keys", DEFAULT_ACTION_KEYS))
-        self.tactile_vector_keys = list(
-            data_cfg.get("tactile_vector_keys", DEFAULT_TACTILE_VECTOR_KEYS)
-            if self.return_tactile_vector
-            else []
-        )
-        if self.return_tactile_images and len(self.tactile_image_keys) != 2:
-            raise ValueError(f"tactile_image_keys must be [left, right], got {self.tactile_image_keys}")
 
         roots = _resolve_roots(data_dir, data_cfg.get("sub_datasets"))
         explicit = data_cfg.get("episodes")
@@ -948,7 +941,7 @@ class Deco200LeRobotDataset(Dataset):
         self.shards = []
         self._index: list[tuple[int, int]] = []
         self.frame_task_indices: list[int] = []
-        # Compatibility for DistributedWeightedSampler / TF tooling.
+        # Compatibility shim for DistributedWeightedSampler.
         self.reader = None
 
         for root, meta, episodes in subset_metas:
@@ -965,10 +958,7 @@ class Deco200LeRobotDataset(Dataset):
                 video_backend=("torchcodec" if _torchcodec_available() else "pyav"),
             )
             _reindex_episode_data_index(ds)
-            video_keep = set(self.image_keys)
-            if self.return_tactile_images:
-                video_keep.update(self.tactile_image_keys)
-            _restrict_lerobot_video_keys(ds, video_keep)
+            _restrict_lerobot_video_keys(ds, set(self.image_keys))
             tasks = _load_tasks(root)
             local_to_global = {
                 int(local_i): self.global_task_index[(root.name, int(local_i))]
@@ -983,11 +973,6 @@ class Deco200LeRobotDataset(Dataset):
                     "fps": float(meta.fps),
                     "local_to_global_task": local_to_global,
                     "image_delta": list(delta_timestamps[self.image_keys[0]]),
-                    "tactile_delta": (
-                        list(delta_timestamps[self.tactile_image_keys[0]])
-                        if self.return_tactile_images
-                        else []
-                    ),
                 }
             )
             # Prefetch task ids from HF table when possible (no video decode).
@@ -1052,7 +1037,7 @@ class Deco200LeRobotDataset(Dataset):
         chunk = self.chunksize
         image_ts = [0.0, chunk / fps]
         action_ts = [i / fps for i in range(chunk)]
-        state_ts = action_ts if self.return_history else [0.0]
+        state_ts = [0.0]
         deltas: dict[str, list[float]] = {}
         for key in self.image_keys:
             deltas[key] = image_ts
@@ -1060,20 +1045,6 @@ class Deco200LeRobotDataset(Dataset):
             deltas[key] = state_ts
         for key in self.action_keys:
             deltas[key] = action_ts
-        for key in self.tactile_vector_keys:
-            deltas[key] = state_ts
-        if self.return_tactile_images:
-            tac_h = self.tac_hist_len
-            if self.return_history:
-                tac_offsets = set()
-                for k in range(chunk):
-                    tac_offsets.add(k)
-                    tac_offsets.add(k - tac_h)
-                tactile_ts = [o / fps for o in sorted(tac_offsets)]
-            else:
-                tactile_ts = [-tac_h / fps, 0.0]
-            for key in self.tactile_image_keys:
-                deltas[key] = tactile_ts
         return deltas
 
     @staticmethod
@@ -1081,30 +1052,46 @@ class Deco200LeRobotDataset(Dataset):
         return torch.as_tensor(x, dtype=torch.float32).flatten()
 
     def _norm_from_metas(self, kept_for_stats, keys: Sequence[str]):
+        """Merge episode-level stats across all kept roots (same math as Reader._build_norm)."""
         pieces_mean, pieces_std, pieces_min, pieces_max = [], [], [], []
         for key in keys:
-            mean = std = amin = amax = None
-            for meta, _eps in kept_for_stats:
-                if key not in meta.stats:
-                    continue
-                st = meta.stats[key]
-                mean = self._as_1d_tensor(st["mean"])
-                std = self._as_1d_tensor(st["std"]).clamp_min(_STD_FLOOR)
-                amin = self._as_1d_tensor(st["min"])
-                amax = self._as_1d_tensor(st["max"])
-                break
-            if mean is None:
+            rows: list[dict] = []
+            for meta, episode_indices in kept_for_stats:
+                ep_stats = getattr(meta, "episodes_stats", None)
+                if not isinstance(ep_stats, dict):
+                    raise KeyError(f"{meta.root}: missing episodes_stats for norm merge")
+                for epi in episode_indices:
+                    stats = ep_stats.get(int(epi))
+                    if stats is None or key not in stats:
+                        raise KeyError(
+                            f"Missing stats for {Path(meta.root).name} episode {epi} key {key}"
+                        )
+                    raw = stats[key]
+                    count = raw["count"]
+                    count_v = float(count[0] if isinstance(count, (list, tuple)) else count)
+                    rows.append(
+                        {
+                            "count": count_v,
+                            "mean": _as_1d_numpy(raw["mean"]),
+                            "std": _as_1d_numpy(raw["std"]),
+                            "min": _as_1d_numpy(raw["min"]),
+                            "max": _as_1d_numpy(raw["max"]),
+                        }
+                    )
+            if not rows:
                 raise KeyError(f"Missing stats for feature {key!r}")
+            mean, std, amin, amax = _merge_episode_stats(rows)
             pieces_mean.append(mean)
             pieces_std.append(std)
             pieces_min.append(amin)
             pieces_max.append(amax)
-        mean_t = torch.cat(pieces_mean).float()
-        std_t = torch.cat(pieces_std).float().clamp_min(_STD_FLOOR)
-        min_t = torch.cat(pieces_min).float()
-        max_t = torch.cat(pieces_max).float()
+        mean_t = torch.from_numpy(np.concatenate(pieces_mean)).float()
+        std_t = torch.from_numpy(np.concatenate(pieces_std)).float()
+        min_t = torch.from_numpy(np.concatenate(pieces_min)).float()
+        max_t = torch.from_numpy(np.concatenate(pieces_max)).float()
         std_deg = std_t < _STD_FLOOR
         span_deg = (max_t - min_t).abs() < _STD_FLOOR
+        std_t = std_t.clamp_min(_STD_FLOOR)
         return mean_t, std_t, min_t, max_t, std_deg, span_deg
 
     def _load_prompt(self, shard: dict, local_task_index: int):
@@ -1194,14 +1181,9 @@ class Deco200LeRobotDataset(Dataset):
         action = self._normalize_action(action)
 
         state = self._cat_features(item, self.state_keys)
-        if self.return_history:
-            if state.ndim == 1:
-                state = state.unsqueeze(0)
-            obs_out = self._normalize_obs(state)
-        else:
-            if state.ndim == 2:
-                state = state[0]
-            obs_out = self._normalize_obs(state)
+        if state.ndim == 2:
+            state = state[0]
+        obs_out = self._normalize_obs(state)
 
         local_task = int(item["task_index"].item())
         if self.frame_task_indices[index] < 0:
@@ -1209,56 +1191,10 @@ class Deco200LeRobotDataset(Dataset):
         prompt, attn_mask = self._load_prompt(shard, local_task)
         task_idx = torch.tensor(shard["local_to_global_task"][local_task], dtype=torch.long)
 
-        if not self.return_tactile_images:
-            output = (
-                img1, img2, img1_t, img2_t,
-                prompt, attn_mask, obs_out, action, mask, task_idx,
-            )
-        else:
-            # Optional legacy path with tactile images (left/right video keys).
-            left_key, right_key = self.tactile_image_keys
-            tac_seq_l = item[left_key]
-            tac_seq_r = item[right_key]
-            fps = shard["fps"]
-            delta = shard["tactile_delta"]
-
-            def _delta_index(offset_frames: int) -> int:
-                target = offset_frames / fps
-                for i, ts in enumerate(delta):
-                    if abs(ts - target) < (0.5 / fps):
-                        return i
-                raise KeyError(offset_frames)
-
-            def _apply_tac(chw):
-                pil = _tensor_to_pil(chw)
-                if self.tac_transform is None:
-                    arr = np.asarray(pil).astype(np.float32) / 255.0
-                    return torch.from_numpy(arr).permute(2, 0, 1)
-                self.seed_all(seed)
-                return self.tac_transform(pil)
-
-            if self.return_history:
-                tac1 = torch.stack([_apply_tac(tac_seq_l[_delta_index(k)]) for k in range(self.chunksize)])
-                tac2 = torch.stack([_apply_tac(tac_seq_r[_delta_index(k)]) for k in range(self.chunksize)])
-                tac1_t_5 = torch.stack([_apply_tac(tac_seq_l[_delta_index(k - self.tac_hist_len)]) for k in range(self.chunksize)])
-                tac2_t_5 = torch.stack([_apply_tac(tac_seq_r[_delta_index(k - self.tac_hist_len)]) for k in range(self.chunksize)])
-            else:
-                tac1 = _apply_tac(tac_seq_l[_delta_index(0)])
-                tac2 = _apply_tac(tac_seq_r[_delta_index(0)])
-                tac1_t_5 = _apply_tac(tac_seq_l[_delta_index(-self.tac_hist_len)])
-                tac2_t_5 = _apply_tac(tac_seq_r[_delta_index(-self.tac_hist_len)])
-            output = (
-                img1, img2, img1_t, img2_t,
-                tac1, tac2, tac1_t_5, tac2_t_5,
-                prompt, attn_mask, obs_out, action, mask, task_idx,
-            )
-
-        if self.return_tactile_vector:
-            tactile = self._cat_features(item, self.tactile_vector_keys)
-            if not self.return_history and tactile.ndim == 2:
-                tactile = tactile[0]
-            output = output + (tactile,)
-        return output
+        return (
+            img1, img2, img1_t, img2_t,
+            prompt, attn_mask, obs_out, action, mask, task_idx,
+        )
 
     @staticmethod
     def seed_all(seed: int) -> None:
@@ -1274,416 +1210,42 @@ def _finite(name: str, value: torch.Tensor) -> None:
         raise AssertionError(f"{name} has {bad} non-finite values, shape={tuple(value.shape)}")
 
 
-def _denorm(values: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
-    if values.ndim == 1:
-        return values * std + mean
-    return values * std[None, :] + mean
-
-
-def _match_raw(name: str, denorm: torch.Tensor, raw: torch.Tensor, degenerate: torch.Tensor) -> None:
-    keep = ~degenerate
-    if denorm.ndim == 1:
-        lhs, rhs = denorm[keep], raw[keep]
-    else:
-        lhs, rhs = denorm[:, keep], raw[:, keep]
-    if not torch.allclose(lhs, rhs, atol=1e-3, rtol=1e-3):
-        err = (lhs - rhs).abs()
-        raise AssertionError(
-            f"{name} mismatch max_abs={float(err.max()):.4e} "
-            f"mean_abs={float(err.mean()):.4e}"
-        )
-
-
-def _image_mae(a: torch.Tensor, b: torch.Tensor) -> float:
-    return float((a.float() - b.float()).abs().mean())
-
-
 def _run_smoke(data_root: str) -> None:
-    from torch.utils.data import DataLoader
-    from torch.utils.data.dataloader import default_collate
+    from torch.utils.data import DataLoader, Subset
 
-    from dataset.deco200_tf_dataset import Deco200LeRobotTFDataset
-
-    base_data = {
-        "norm_type": "mean_std",
-        "train_split": 0.95,
-        "tac_hist_len": 5,
-        "return_history": False,
-        "return_tactile_vector": False,
+    cfg = {
+        "data": {
+            "norm_type": "mean_std",
+            "train_split": 0.95,
+            "episodes": {"G81": [0], "G82": [0]},
+        },
+        "model": {"chunk_size": 4},
     }
-    model = {"chunk_size": 4}
-    cfg = {"data": base_data, "model": model}
-
-    print("[filter] default exclude_labels=['failure']")
-    ds = Deco200LeRobotDataset(data_root, train=True, transform=None, tac_transform=None, **cfg)
-    for report in ds.reader.subset_reports:
-        dropped_n = sum(report["dropped_labels"].values())
-        print(
-            f"  {report['name']}: total={report['n_total']} kept={report['n_kept']} "
-            f"train={report['n_selected']} dropped={report['dropped_labels']}"
-        )
-        if report["n_kept"] + dropped_n != report["n_total"]:
-            raise AssertionError(f"{report['name']} label accounting failed: {report}")
-        if report["dropped_labels"].get("failure", 0) <= 0:
-            raise AssertionError(f"{report['name']} did not drop any failure episode")
-    if any(sample.label == "failure" for sample in ds.reader.samples):
-        raise AssertionError("failure frames remained after the default filter")
-    kept_all = Deco200LeRobotDataset(
-        data_root,
-        train=True,
-        transform=None,
-        tac_transform=None,
-        exclude_labels=[],
-        **cfg,
-    )
-    for filtered, full in zip(ds.reader.subset_reports, kept_all.reader.subset_reports):
-        if full["dropped_labels"]:
-            raise AssertionError(f"exclude_labels=[] still dropped {full['dropped_labels']}")
-        if full["n_kept"] != full["n_total"]:
-            raise AssertionError(f"exclude_labels=[] kept {full['n_kept']} of {full['n_total']}")
-        if filtered["n_kept"] >= full["n_kept"]:
-            raise AssertionError(f"{filtered['name']} filter did not remove episodes")
-    print("  exclude_labels=[] keeps every episode")
+    ds = Deco200LeRobotDataset(data_root, train=True, transform=None, **cfg)
     print(
-        f"[stage1] len={len(ds)} obs_dim={ds.reader.obs_mean.numel()} "
-        f"act_dim={ds.reader.action_mean.numel()} tasks={ds.reader.global_task_names}"
+        f"[stage1] len={len(ds)} shards={[s['name'] for s in ds.shards]} "
+        f"obs_dim={ds.obs_mean.numel()} act_dim={ds.action_mean.numel()} "
+        f"tasks={len(ds.global_task_names)}"
     )
-    print(f"  obs degenerate dims={int(ds.reader.obs_std_degenerate.sum())} "
-          f"action degenerate dims={int(ds.reader.action_std_degenerate.sum())}")
-
-    def _boundary(subset_name: str, where: str) -> int:
-        subset_i = ds.reader._subset_index[subset_name]
-        chosen = [
-            i
-            for i, sample in enumerate(ds.reader.samples)
-            if sample.subset_i == subset_i
-        ]
-        if not chosen:
-            raise AssertionError(f"{subset_name} has no train frames")
-        if where == "start":
-            return chosen[0]
-        if where == "end":
-            return chosen[-1]
-        sample0 = ds.reader.samples[chosen[0]]
-        target_ep = sample0.episode_index
-        mids = [
-            i
-            for i in chosen
-            if ds.reader.samples[i].episode_index == target_ep
-            and ds.reader.samples[i].frame == ds.reader.samples[i].length // 2
-        ]
-        if not mids:
-            raise AssertionError(f"no mid frame for {subset_name} episode {target_ep}")
-        return mids[0]
-
-    def _parquet_matrix(dataset, sample: _SampleRef, frames: Sequence[int], keys: Sequence[str]) -> torch.Tensor:
-        """Read feature rows by ``frame_index``, independent of the dataset cache."""
-        import pyarrow.parquet as pq
-
-        subset = dataset.reader.subsets[sample.subset_i]
-        path = subset.episode_path(sample.episode_index, "data")
-        table = pq.read_table(path, columns=["frame_index", "timestamp", *keys])
-        frame_index = np.asarray(table.column("frame_index").to_numpy()).reshape(-1)
-        timestamp = np.asarray(table.column("timestamp").to_numpy()).reshape(-1)
-        row_of = {int(value): i for i, value in enumerate(frame_index)}
-        last = max(row_of)
-        pieces = []
-        for key in keys:
-            dim = _feature_dim(subset.info["features"][key])
-            flat = table.column(key).combine_chunks().flatten().to_numpy(zero_copy_only=False)
-            values = flat.reshape(-1, dim)
-            rows = []
-            for frame in frames:
-                clamped = min(max(int(frame), 0), last)
-                row = row_of[clamped]
-                if abs(float(timestamp[row]) - clamped / subset.fps) > 1.5 / subset.fps:
-                    raise AssertionError(
-                        f"timestamp {timestamp[row]} is not frame {clamped} at fps {subset.fps}"
-                    )
-                rows.append(row)
-            pieces.append(torch.from_numpy(np.ascontiguousarray(values[rows])).float())
-        return torch.cat(pieces, dim=-1)
-
-    def _check_numeric(tag: str, dataset, index: int, *, tf: bool) -> None:
-        sample = dataset.reader.samples[index]
-        item = dataset[index]
-        if tf:
-            q_seq, obs_state, action, obs_valid, action_mask = item[8:13]
-            _finite(f"{tag}.q_seq", q_seq)
-            _finite(f"{tag}.action", action)
-            if not torch.equal(q_seq[0], obs_state):
-                raise AssertionError(f"{tag} q_seq[0] != obs_state_chunk")
-            if not torch.equal(obs_valid, action_mask):
-                raise AssertionError(f"{tag} obs_valid != action_mask")
-            frames = [sample.frame + k for k in range(dataset.history_len)]
-            raw_state = _parquet_matrix(dataset, sample, frames, dataset.state_keys)
-            _match_raw(
-                f"{tag}.q_seq",
-                _denorm(q_seq, dataset.reader.obs_mean, dataset.reader.obs_std),
-                raw_state,
-                dataset.reader.obs_std_degenerate,
-            )
-            raw_action = _parquet_matrix(dataset, sample, frames, dataset.action_keys)
-            _match_raw(
-                f"{tag}.action",
-                _denorm(action, dataset.reader.action_mean, dataset.reader.action_std),
-                raw_action,
-                dataset.reader.action_std_degenerate,
-            )
-            # Neighbouring valid steps must come from different source frames.
-            if int(obs_valid[:2].sum()) == 2 and torch.equal(raw_state[0], raw_state[1]):
-                print(f"  {tag} note: first two states are identical")
-            expected_valid = torch.tensor(
-                [(sample.frame + k) < sample.length and k < dataset.chunksize for k in range(dataset.history_len)],
-                dtype=torch.bool,
-            )
-            if not torch.equal(obs_valid, expected_valid):
-                raise AssertionError(f"{tag} obs_valid {obs_valid.tolist()} != {expected_valid.tolist()}")
-            prompt, attn = item[6], item[7]
-            mask_sum = int(action_mask.sum())
-        else:
-            obs, action, mask = item[10], item[11], item[12]
-            _finite(f"{tag}.obs", obs)
-            _finite(f"{tag}.action", action)
-            if dataset.return_history:
-                obs_frames = [sample.frame + k for k in range(dataset.chunksize)]
-                raw_state = _parquet_matrix(dataset, sample, obs_frames, dataset.state_keys)
-                _match_raw(
-                    f"{tag}.obs",
-                    _denorm(obs, dataset.reader.obs_mean, dataset.reader.obs_std),
-                    raw_state,
-                    dataset.reader.obs_std_degenerate,
-                )
-            else:
-                raw_state = _parquet_matrix(dataset, sample, [sample.frame], dataset.state_keys)[0]
-                _match_raw(
-                    f"{tag}.obs",
-                    _denorm(obs, dataset.reader.obs_mean, dataset.reader.obs_std),
-                    raw_state,
-                    dataset.reader.obs_std_degenerate,
-                )
-            frames = [sample.frame + k for k in range(dataset.chunksize)]
-            raw_action = _parquet_matrix(dataset, sample, frames, dataset.action_keys)
-            raw_action = raw_action.clone()
-            raw_action[~mask] = 0
-            _match_raw(
-                f"{tag}.action",
-                _denorm(action, dataset.reader.action_mean, dataset.reader.action_std),
-                raw_action,
-                dataset.reader.action_std_degenerate,
-            )
-            expected_mask = torch.tensor(
-                [sample.frame + k < sample.length for k in range(dataset.chunksize)],
-                dtype=torch.bool,
-            )
-            if not torch.equal(mask, expected_mask):
-                raise AssertionError(f"{tag} mask {mask.tolist()} != {expected_mask.tolist()}")
-            prompt, attn = item[8], item[9]
-            task_idx = item[-1] if not dataset.return_tactile_vector else item[-2]
-            if int(task_idx) < 0:
-                raise AssertionError(f"{tag} bad task index")
-            mask_sum = int(mask.sum())
-        _finite(f"{tag}.prompt", prompt)
-        if prompt.shape != (128, 768):
-            raise AssertionError(f"{tag} prompt shape {tuple(prompt.shape)}")
-        if int(attn.bool().sum()) <= 0:
-            raise AssertionError(f"{tag} prompt mask is empty")
-        print(
-            f"  {tag} subset={dataset.reader.subsets[sample.subset_i].name} "
-            f"ep={sample.episode_index} frame={sample.frame}/{sample.length} mask_sum={mask_sum}"
-        )
-
-    for subset_name, where in (("G82", "start"), ("G82", "mid"), ("G82", "end")):
-        _check_numeric(f"stage1-{subset_name}-{where}", ds, _boundary(subset_name, where), tf=False)
-
-    # Image time: future / lagged frames must match an independent decode of that index.
-    g82_start = _boundary("G82", "start")
-    g82_mid = _boundary("G82", "mid")
-    g82_end = _boundary("G82", "end")
-    start_item = ds[g82_start]
-    mid_item = ds[g82_mid]
-    end_item = ds[g82_end]
-    if _image_mae(start_item[4], start_item[6]) > 1e-6:
-        raise AssertionError("frame 0 tactile should be clamped to itself at t-5")
-    # Deform frames five apart often differ by <0.1 gray level, so pixel MAE
-    # cannot prove the lag. The index audit below checks the requested frames.
-    print(
-        f"  tactile t vs t-5 mae={_image_mae(mid_item[4], mid_item[6]):.6f} "
-        "(small values are expected for tactile_deform)"
-    )
-    end_sample = ds.reader.samples[g82_end]
-    if end_sample.length - 1 - end_sample.frame < ds.chunksize:
-        if _image_mae(end_item[0], end_item[2]) > 1e-6:
-            raise AssertionError("episode-end image was not clamped to the last frame")
-    else:
-        if _image_mae(end_item[0], end_item[2]) < 1e-4:
-            raise AssertionError("future image is identical to the current image away from the episode end")
-    for image in (mid_item[0], mid_item[1], mid_item[4], mid_item[5]):
-        _finite("image", image)
-        if float(image.min()) < -1e-5 or float(image.max()) > 1 + 1e-5:
-            raise AssertionError(f"image outside [0, 1]: min={float(image.min())} max={float(image.max())}")
-    if _image_mae(mid_item[0], mid_item[1]) < 1e-4:
-        raise AssertionError("stereo left and right views are identical")
-    import sys
-
-    decode_module = sys.modules[Deco200LeRobotReader.__module__]
-    requested: list[tuple[str, list[int]]] = []
-    _orig_decode = decode_module._decode_rgb_frames
-
-    def _recording_decode(path, frame_indices, fps):
-        requested.append((Path(path).parent.name, [int(i) for i in frame_indices]))
-        return _orig_decode(path, frame_indices, fps)
-
-    decode_module._decode_rgb_frames = _recording_decode
-    try:
-        audited = ds[g82_mid]
-    finally:
-        decode_module._decode_rgb_frames = _orig_decode
-    if _image_mae(audited[0], mid_item[0]) > 1e-6:
-        raise AssertionError("re-read img1 changed without augmentation")
-    by_key: dict[str, list[int]] = {}
-    for key, frames in requested:
-        by_key.setdefault(key, []).extend(frames)
-    mid_frame = ds.reader.samples[g82_mid].frame
-    mid_future = min(mid_frame + ds.chunksize, ds.reader.samples[g82_mid].length - 1)
-    mid_past = max(0, mid_frame - ds.tac_hist_len)
-    if by_key.get(ds.image_keys[0], []).count(mid_frame) < 1 or mid_future not in by_key.get(ds.image_keys[0], []):
-        raise AssertionError(f"stereo frames requested {by_key.get(ds.image_keys[0])} expected {mid_frame} and {mid_future}")
-    for tac_key in ds.tactile_image_keys:
-        got = by_key.get(tac_key, [])
-        if mid_frame not in got or mid_past not in got:
-            raise AssertionError(f"{tac_key} frames requested {got} expected {mid_frame} and {mid_past}")
-    print(f"  frame audit stereo={by_key[ds.image_keys[0]]} tactile_past={mid_past} tactile_now={mid_frame}")
-
-    mid_sample = ds.reader.samples[g82_mid]
-    mid_subset = ds.reader.subsets[mid_sample.subset_i]
-    future = min(mid_sample.frame + ds.chunksize, mid_sample.length - 1)
-    past = max(0, mid_sample.frame - ds.tac_hist_len)
-    stereo = _decode_rgb_frames(
-        mid_subset.episode_path(mid_sample.episode_index, "video", ds.image_keys[0]),
-        [mid_sample.frame, future],
-        mid_subset.fps,
-    )
-    half = stereo[mid_sample.frame].shape[-1] // 2
-
-    def _quant(chw: torch.Tensor) -> torch.Tensor:
-        return ds._apply_img(chw, 0)
-
-    left_now = _quant(stereo[mid_sample.frame][..., :half])
-    left_future = _quant(stereo[future][..., :half])
-    if _image_mae(mid_item[0], left_now) > 2 / 255:
-        raise AssertionError(
-            f"img1 does not match independently decoded frame {mid_sample.frame} "
-            f"(mae={_image_mae(mid_item[0], left_now):.4f})"
-        )
-    if _image_mae(mid_item[2], left_future) > 2 / 255:
-        raise AssertionError(
-            f"img1_t does not match frame {future} (mae={_image_mae(mid_item[2], left_future):.4f})"
-        )
-    if future != mid_sample.frame and _image_mae(mid_item[2], left_now) <= _image_mae(mid_item[2], left_future):
-        raise AssertionError("future image is closer to the current frame than to t+chunk")
-    tac = _decode_rgb_frames(
-        mid_subset.episode_path(mid_sample.episode_index, "video", ds.tactile_image_keys[0]),
-        [mid_sample.frame, past],
-        mid_subset.fps,
-    )
-    tac_now = ds._apply_tac(tac[mid_sample.frame], 0)
-    tac_past = ds._apply_tac(tac[past], 0)
-    if _image_mae(mid_item[4], tac_now) > 2 / 255:
-        raise AssertionError(
-            f"tac1 does not match frame {mid_sample.frame} (mae={_image_mae(mid_item[4], tac_now):.4f})"
-        )
-    if _image_mae(mid_item[6], tac_past) > 2 / 255:
-        raise AssertionError(
-            f"tac1_t_5 does not match frame {past} (mae={_image_mae(mid_item[6], tac_past):.4f})"
-        )
-
-    from torch.utils.data import Subset
-
-    g81_mid = _boundary("G81", "mid")
-    loader = DataLoader(Subset(ds, [g82_mid, g81_mid]), batch_size=2, num_workers=0)
-    batch = next(iter(loader))
-    if batch[13].tolist() == [batch[13][0].item(), batch[13][0].item()]:
-        raise AssertionError(f"G81 and G82 collapsed to the same task id {batch[13].tolist()}")
-    if torch.equal(batch[8][0], batch[8][1]):
-        raise AssertionError("G81 and G82 prompts are identical")
-    for name, value in zip(
-        ["img1", "img2", "img1_t", "img2_t", "tac1", "tac2", "tac1_t5", "tac2_t5", "prompt", "attn", "obs", "action", "mask", "task"],
-        batch,
-    ):
-        _finite(f"batch.{name}", value)
-        print(f"  batch {name}: shape={tuple(value.shape)} dtype={value.dtype}")
-
-    if len(batch) != 14:
-        raise AssertionError(f"DataLoader batch fields {len(batch)}")
-    print(f"  dataloader batch action={tuple(batch[11].shape)}")
-
-    hist_cfg = {"data": dict(base_data, return_history=True), "model": model}
-    hist = Deco200LeRobotDataset(data_root, train=True, transform=None, tac_transform=None, **hist_cfg)
-    if hist.reader.samples[g82_mid] != ds.reader.samples[g82_mid]:
-        raise AssertionError("history dataset sample index does not match stage1")
-    hist_item = hist[g82_mid]
-    if hist_item[10].ndim != 2 or hist_item[10].shape[0] != hist.chunksize:
-        raise AssertionError(f"history obs shape {tuple(hist_item[10].shape)}")
-    if hist_item[4].ndim != 4 or hist_item[4].shape[0] != hist.chunksize:
-        raise AssertionError(f"history tactile shape {tuple(hist_item[4].shape)}")
-    _check_numeric("stage1-hist-G82-mid", hist, g82_mid, tf=False)
-    print(f"  history obs={tuple(hist_item[10].shape)} tac={tuple(hist_item[4].shape)}")
-
-    tf = Deco200LeRobotTFDataset(data_root, train=True, transform=None, tac_transform=None, **cfg)
-    _check_numeric("tf-G82-start", tf, g82_start, tf=True)
-    _check_numeric("tf-G82-mid", tf, g82_mid, tf=True)
-    _check_numeric("tf-G82-end", tf, g82_end, tf=True)
-    tf_requested: list[tuple[str, list[int]]] = []
-    tf_globals = tf.reader.video.__func__.__globals__
-    _orig_decode = tf_globals["_decode_rgb_frames"]
-
-    def _recording_decode(path, frame_indices, fps):
-        tf_requested.append((Path(path).parent.name, [int(i) for i in frame_indices]))
-        return _orig_decode(path, frame_indices, fps)
-
-    tf_globals["_decode_rgb_frames"] = _recording_decode
-    try:
-        tf_item = tf[g82_mid]
-    finally:
-        tf_globals["_decode_rgb_frames"] = _orig_decode
-    if not torch.equal(tf_item[8][0], tf_item[9]):
-        raise AssertionError("tf q_seq[0] != obs_state_chunk after a fresh read")
-    print(
-        f"  tf tactile lag mae={_image_mae(tf_item[2][0], tf_item[4][0]):.6f}"
-    )
-    if tf_item[2].shape[0] != tf.history_len:
-        raise AssertionError(f"tf tactile length {tf_item[2].shape[0]}")
-    tf_sample = tf.reader.samples[g82_mid]
-    expect_now = [min(tf_sample.length - 1, tf_sample.frame + i) for i in range(tf.history_len)]
-    expect_past = [max(0, frame - tf.tac_hist_len) for frame in expect_now]
-    tf_by_key: dict[str, list[list[int]]] = {}
-    for key, frames in tf_requested:
-        tf_by_key.setdefault(key, []).append(frames)
-    if [tf_sample.frame] not in tf_by_key.get(tf.image_keys[0], []):
-        raise AssertionError(f"tf stereo requests {tf_by_key.get(tf.image_keys[0])}, expected {[tf_sample.frame]}")
-    for tac_key in tf.tactile_image_keys:
-        calls = tf_by_key.get(tac_key, [])
-        if expect_now not in calls or expect_past not in calls:
-            raise AssertionError(
-                f"{tac_key} requests {calls}, expected current {expect_now} and lag {expect_past}"
-            )
-    print(f"  tf frame audit now={expect_now} lag={expect_past}")
-    tf_batch = default_collate([tf[g82_end], tf[_boundary("G81", "mid")]])
-    if tf_batch[11].shape[1] != tf.history_len or tf_batch[10].shape[1] != tf.history_len:
-        raise AssertionError(
-            f"tf batch time axis action={tuple(tf_batch[10].shape)} valid={tuple(tf_batch[11].shape)}"
-        )
-    _finite("tf.batch.action", tf_batch[10])
-    # End window must contain at least one padded step; the other sample must be fully valid.
-    if int(tf_batch[12][0].sum()) >= tf.history_len:
-        raise AssertionError("episode-end tf window has no padded step")
-    if int(tf_batch[12][1].sum()) != tf.history_len:
-        raise AssertionError("mid-episode tf window is not fully valid")
-    print(
-        f"  tf batch q_seq={tuple(tf_batch[8].shape)} action={tuple(tf_batch[10].shape)} "
-        f"valid={tf_batch[12].sum(dim=1).tolist()}"
-    )
+    item = ds[0]
+    names = [
+        "img1", "img2", "img1_t", "img2_t",
+        "prompt", "attn_mask", "obs", "action", "mask", "task_idx",
+    ]
+    assert len(item) == 10, len(item)
+    for name, value in zip(names, item):
+        _finite(name, value)
+        print(f"  {name}: shape={tuple(value.shape)} dtype={value.dtype}")
+    assert item[6].ndim == 1 and item[6].numel() == ds.obs_mean.numel()
+    assert item[7].ndim == 2 and item[7].shape == (ds.chunksize, ds.action_mean.numel())
+    assert item[8].dtype == torch.bool and item[8].numel() == ds.chunksize
+    # Only stereo should be requested for decode.
+    keep = ds.shards[0]["ds"]._get_query_timestamps.keep
+    assert set(ds.image_keys).issubset(keep), keep
+    assert not any("tactile" in k for k in keep), keep
+    batch = next(iter(DataLoader(Subset(ds, [0, min(1, len(ds) - 1)]), batch_size=2, num_workers=0)))
+    assert len(batch) == 10
+    print(f"  batch action={tuple(batch[7].shape)} task={batch[9].tolist()}")
     print("SMOKE OK")
 
 

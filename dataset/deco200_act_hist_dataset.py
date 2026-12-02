@@ -1,32 +1,30 @@
-"""Deco200 dataset variant that returns action history for A2AWM.
+"""Deco200 stage1 dataset with action history for A2AWM.
 
 Same layout as ``Deco200LeRobotDataset``, with ``act_hist`` inserted before
-``mask`` (tabero-style ``data.return_act_hist``).
+``mask`` (``data.return_act_hist`` / ``hist_len``).
 """
 
 from __future__ import annotations
 
 import random
 
-import numpy as np
 import torch
 
-from dataset.deco200_dataset import Deco200LeRobotDataset, _tensor_to_pil
+from dataset.deco200_dataset import Deco200LeRobotDataset, _patch_lerobot_video_decode
 
 
 class Deco200ActHistLeRobotDataset(Deco200LeRobotDataset):
-    """Deco200 stage1 samples plus previous action chunk ``act_hist``.
+    """Stage1 samples plus previous action chunk ``act_hist``.
 
     Config knobs (under ``data`` / ``model``):
       - ``hist_len``: history length (default ``model.hist_len`` or ``chunk_size``)
       - ``return_act_hist``: kept for compatibility; this class always returns act_hist
 
-    Output (``return_tactile_images=False``):
+    Output:
 
       img1, img2, img1_t, img2_t,
       prompt, attn_mask, obs, action, act_hist, mask, task_idx
 
-    With tactile images, ``act_hist`` is likewise inserted before ``mask``.
     ``act_hist`` shape is ``[hist_len, act_dim]`` from offsets
     ``[-hist_len, ..., -1]``; ``action`` remains the future chunk
     ``[0, ..., chunk_size-1]``.
@@ -37,7 +35,6 @@ class Deco200ActHistLeRobotDataset(Deco200LeRobotDataset):
         data_dir,
         train: bool = True,
         transform=None,
-        tac_transform=None,
         exclude_labels=None,
         **args,
     ):
@@ -56,7 +53,6 @@ class Deco200ActHistLeRobotDataset(Deco200LeRobotDataset):
             data_dir,
             train=train,
             transform=transform,
-            tac_transform=tac_transform,
             exclude_labels=exclude_labels,
             **args,
         )
@@ -69,7 +65,7 @@ class Deco200ActHistLeRobotDataset(Deco200LeRobotDataset):
         action_offsets = hist_offsets + fut_offsets
         action_ts = [o / fps for o in action_offsets]
         self._action_offsets = action_offsets
-        state_ts = [i / fps for i in range(chunk)] if self.return_history else [0.0]
+        state_ts = [0.0]
         deltas: dict[str, list[float]] = {}
         for key in self.image_keys:
             deltas[key] = image_ts
@@ -77,25 +73,9 @@ class Deco200ActHistLeRobotDataset(Deco200LeRobotDataset):
             deltas[key] = state_ts
         for key in self.action_keys:
             deltas[key] = action_ts
-        for key in self.tactile_vector_keys:
-            deltas[key] = state_ts
-        if self.return_tactile_images:
-            tac_h = self.tac_hist_len
-            if self.return_history:
-                tac_offsets = set()
-                for k in range(chunk):
-                    tac_offsets.add(k)
-                    tac_offsets.add(k - tac_h)
-                tactile_ts = [o / fps for o in sorted(tac_offsets)]
-            else:
-                tactile_ts = [-tac_h / fps, 0.0]
-            for key in self.tactile_image_keys:
-                deltas[key] = tactile_ts
         return deltas
 
     def __getitem__(self, index: int):
-        from dataset.deco200_dataset import _patch_lerobot_video_decode
-
         _patch_lerobot_video_decode()
         shard_i, local_i = self._index[index]
         shard = self.shards[shard_i]
@@ -153,14 +133,9 @@ class Deco200ActHistLeRobotDataset(Deco200LeRobotDataset):
         action = self._normalize_action(action)
 
         state = self._cat_features(item, self.state_keys)
-        if self.return_history:
-            if state.ndim == 1:
-                state = state.unsqueeze(0)
-            obs_out = self._normalize_obs(state)
-        else:
-            if state.ndim == 2:
-                state = state[0]
-            obs_out = self._normalize_obs(state)
+        if state.ndim == 2:
+            state = state[0]
+        obs_out = self._normalize_obs(state)
 
         local_task = int(item["task_index"].item())
         if self.frame_task_indices[index] < 0:
@@ -168,67 +143,7 @@ class Deco200ActHistLeRobotDataset(Deco200LeRobotDataset):
         prompt, attn_mask = self._load_prompt(shard, local_task)
         task_idx = torch.tensor(shard["local_to_global_task"][local_task], dtype=torch.long)
 
-        if not self.return_tactile_images:
-            out = [
-                img1, img2, img1_t, img2_t,
-                prompt, attn_mask, obs_out, action,
-            ]
-        else:
-            left_key, right_key = self.tactile_image_keys
-            tac_seq_l = item[left_key]
-            tac_seq_r = item[right_key]
-            fps = shard["fps"]
-            delta = shard["tactile_delta"]
-
-            def _delta_index(offset_frames: int) -> int:
-                target = offset_frames / fps
-                for i, ts in enumerate(delta):
-                    if abs(ts - target) < (0.5 / fps):
-                        return i
-                raise KeyError(offset_frames)
-
-            def _apply_tac(chw):
-                pil = _tensor_to_pil(chw)
-                if self.tac_transform is None:
-                    arr = np.asarray(pil).astype(np.float32) / 255.0
-                    return torch.from_numpy(arr).permute(2, 0, 1)
-                self.seed_all(seed)
-                return self.tac_transform(pil)
-
-            if self.return_history:
-                tac1 = torch.stack(
-                    [_apply_tac(tac_seq_l[_delta_index(k)]) for k in range(self.chunksize)]
-                )
-                tac2 = torch.stack(
-                    [_apply_tac(tac_seq_r[_delta_index(k)]) for k in range(self.chunksize)]
-                )
-                tac1_t_5 = torch.stack(
-                    [
-                        _apply_tac(tac_seq_l[_delta_index(k - self.tac_hist_len)])
-                        for k in range(self.chunksize)
-                    ]
-                )
-                tac2_t_5 = torch.stack(
-                    [
-                        _apply_tac(tac_seq_r[_delta_index(k - self.tac_hist_len)])
-                        for k in range(self.chunksize)
-                    ]
-                )
-            else:
-                tac1 = _apply_tac(tac_seq_l[_delta_index(0)])
-                tac2 = _apply_tac(tac_seq_r[_delta_index(0)])
-                tac1_t_5 = _apply_tac(tac_seq_l[_delta_index(-self.tac_hist_len)])
-                tac2_t_5 = _apply_tac(tac_seq_r[_delta_index(-self.tac_hist_len)])
-            out = [
-                img1, img2, img1_t, img2_t,
-                tac1, tac2, tac1_t_5, tac2_t_5,
-                prompt, attn_mask, obs_out, action,
-            ]
-
-        out.extend([act_hist, mask, task_idx])
-        if self.return_tactile_vector:
-            tactile = self._cat_features(item, self.tactile_vector_keys)
-            if not self.return_history and tactile.ndim == 2:
-                tactile = tactile[0]
-            out.append(tactile)
-        return tuple(out)
+        return (
+            img1, img2, img1_t, img2_t,
+            prompt, attn_mask, obs_out, action, act_hist, mask, task_idx,
+        )

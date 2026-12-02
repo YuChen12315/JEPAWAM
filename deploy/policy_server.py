@@ -389,6 +389,18 @@ class InferenceServer:
         self.act_hist = None
         self._last_norm_chunk = None  # [chunk, act_dim] normalized
         self._episode_step = 0
+        self.arm_fk = None
+        try:
+            from utils.robot_arm_fk import H2ArmFK
+
+            self.arm_fk = H2ArmFK()
+            print("[policy_server] H2 arm FK ready (cold-start act_hist from state)", flush=True)
+        except Exception as exc:
+            print(
+                f"[policy_server] warning: arm FK unavailable ({exc}); "
+                "cold-start act_hist falls back to zeros",
+                flush=True,
+            )
 
     @property
     def contract(self):
@@ -471,13 +483,22 @@ class InferenceServer:
         img2 = cv2.cvtColor(stereo[:, middle:], cv2.COLOR_BGR2RGB)
 
         n_executed = self._n_executed_from_header(header)
-        # EE pose is unavailable in state (joints only). Cold-start with zeros,
-        # then episode-start front-fill with the first predicted action (matches
+        # Cold-start: reconstruct the current EE pose from arm joints via FK
+        # (head/hand actions mirror measured joints) instead of zeros; then
+        # episode-start front-fill with the first predicted action (matches
         # dataset padding). Later queries slide by n_executed like eval.
         if self.act_hist is None:
-            self.act_hist = torch.zeros(
-                1, self.hist_len, self.action_dim, device=self.device, dtype=torch.float32
-            )
+            act0 = torch.zeros(self.action_dim, dtype=torch.float32)
+            if self.arm_fk is not None:
+                try:
+                    act0 = torch.as_tensor(
+                        self.arm_fk.state_to_action(state), dtype=torch.float32
+                    )
+                except Exception as exc:
+                    print(f"[policy_server] FK cold-start failed: {exc}", flush=True)
+            self.act_hist = normalize_action(act0.to(self.device), self.config).view(
+                1, 1, -1
+            ).expand(1, self.hist_len, self.action_dim).contiguous().clone()
         else:
             self._advance_hist_from_last_chunk(n_executed)
 

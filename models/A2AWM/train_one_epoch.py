@@ -11,60 +11,25 @@ def strip_task_idx(batch):
     """Split optional trailing task_idx.
 
     Supported lengths (incl. task):
-      10 / 11  — deco200 without tactile images (+ optional act_hist)
-      14 / 15  — with tactile images (+ optional act_hist)
+      10 — stage1 without act_hist
+      11 — stage1 with act_hist
     """
-    if len(batch) in (10, 11, 14, 15):
+    if len(batch) in (10, 11):
         return batch[:-1], batch[-1]
     return batch, None
 
 
 def _parse_batch(batch):
-    """Parse UniVTAC/deco200-style batch, optionally with act_hist.
+    """Parse deco200 stage1 batch, optionally with act_hist.
 
-    Without act_hist (14 fields incl. task):
-      img1, img2, img1_t, img2_t, tac*, prompt, attn, obs, action, mask, task
-    With act_hist (15 fields incl. task):
+    Without act_hist (10 fields incl. task):
+      img1, img2, img1_t, img2_t, prompt, attn, obs, action, mask, task
+    With act_hist (11 fields incl. task):
       ... obs, action, act_hist, mask, task
-    Without tactile (10/11 fields incl. task):
-      img1, img2, img1_t, img2_t, prompt, attn, obs, action, [act_hist,] mask, task
     """
     batch, _task_idx = strip_task_idx(batch)
     act_hist = None
-    if len(batch) == 14:
-        (
-            img1,
-            img2,
-            img1_t,
-            img2_t,
-            _tac1,
-            _tac2,
-            _tac1_t,
-            _tac2_t,
-            prompt,
-            attn_mask,
-            obs_state,
-            action,
-            act_hist,
-            mask,
-        ) = batch
-    elif len(batch) == 13:
-        (
-            img1,
-            img2,
-            img1_t,
-            img2_t,
-            _tac1,
-            _tac2,
-            _tac1_t,
-            _tac2_t,
-            prompt,
-            attn_mask,
-            obs_state,
-            action,
-            mask,
-        ) = batch
-    elif len(batch) == 10:
+    if len(batch) == 10:
         (
             img1,
             img2,
