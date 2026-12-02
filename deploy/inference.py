@@ -1,37 +1,11 @@
 import torch
 from PIL import Image
 from torchvision.transforms import v2 as transforms
-
-class letterbox:
-    """
-    Resize image with preserved aspect ratio and pad to square size.
-    Keep behavior aligned with training/eval preprocessing in train.py.
-    """
-
-    def __init__(self, size=256, fill=128):
-        self.size = int(size)
-        self.fill = fill
-
-    def __call__(self, img: Image.Image):
-        w, h = img.size
-        scale = self.size / max(h, w)
-        new_w, new_h = int(w * scale), int(h * scale)
-        img = img.resize((new_w, new_h), Image.BILINEAR)
-
-        pad_w = self.size - new_w
-        pad_h = self.size - new_h
-        left = pad_w // 2
-        top = pad_h // 2
-        right = pad_w - left
-        bottom = pad_h - top
-        img = transforms.functional.pad(img, (left, top, right, bottom), fill=self.fill)
-        return img
     
-def preprocess(img1, img2, obs, tac1, tac2, yaml_config, device=None):
+def preprocess(img1, img2, obs, yaml_config, device=None):
     norm_type = yaml_config['data']['norm_type']
     model_config = yaml_config['model']
     use_obs = model_config.get('obs_state', True)
-    use_tac = model_config.get('tac_state', False)
 
     if use_obs:     # norm obs (kept strictly aligned with UniVTACDataset)
         obs = torch.tensor(obs, dtype=torch.float32)
@@ -56,7 +30,7 @@ def preprocess(img1, img2, obs, tac1, tac2, yaml_config, device=None):
 
     # preprocess image
     img_config = yaml_config['data']
-    resize_transform = letterbox(size=img_config['img_size'][0])
+    resize_transform = transforms.Resize(img_config['img_size'])
     test_transform = transforms.Compose([
         resize_transform,
         transforms.ToImage(),
@@ -72,30 +46,12 @@ def preprocess(img1, img2, obs, tac1, tac2, yaml_config, device=None):
     img2 = test_transform(img2)
     img2 = img2.unsqueeze(0) # pil2tensor and unsqueeze (b, 3, h, w)
     img1, img2 = img1.to(device), img2.to(device)
-
-    if use_tac:
-        tac_transform = transforms.Compose([
-            transforms.Resize(img_config['tac_size']),
-            transforms.ToImage(),
-            transforms.ToDtype(torch.float32, scale=True),
-            transforms.Normalize(
-                mean=img_config['tac_mean'],
-                std=img_config['tac_std'])
-        ])
-        tac1 = Image.fromarray(tac1)
-        tac1 = tac_transform(tac1)
-        tac1 = tac1.unsqueeze(0) # pil2tensor and unsqueeze (b, 3, h, w)
-        tac2 = Image.fromarray(tac2)
-        tac2 = tac_transform(tac2)
-        tac2 = tac2.unsqueeze(0) # pil2tensor and unsqueeze (b, 3, h, w)
-        tac1, tac2 = tac1.to(device), tac2.to(device)
-    return img1, img2, obs, tac1, tac2
+    return img1, img2, obs
 
 
 def postprocess(action, yaml_config):
     """Inverse of UniVTACDataset normalization. Must mirror dataset forward path exactly."""
     norm_type = yaml_config['data']['norm_type']
-    action_dim = len(yaml_config['data']['action_mean'])
     if norm_type == 'mean_std':
         action_mean = torch.tensor(yaml_config['data']['action_mean'])
         action_std = torch.tensor(yaml_config['data']['action_std']).clamp_min(1e-8)
@@ -108,17 +64,27 @@ def postprocess(action, yaml_config):
     return action
 
 
-def predict_action(model, device, yaml_config, img1, img2, text_embedding, mask, obs, task_idx=None, tac1=None, tac2=None):
-    use_task_condition = yaml_config.get("model", {}).get("use_task_condition", False)
+def normalize_action(action, yaml_config):
+    """Forward-normalize actions into model input space (inverse of ``postprocess``)."""
+    norm_type = yaml_config["data"]["norm_type"]
+    device, dtype = action.device, action.dtype
+    if norm_type == "mean_std":
+        action_mean = torch.tensor(yaml_config["data"]["action_mean"], device=device, dtype=dtype)
+        action_std = torch.tensor(
+            yaml_config["data"]["action_std"], device=device, dtype=dtype
+        ).clamp_min(1e-8)
+        return (action - action_mean) / action_std
+    action_min = torch.tensor(yaml_config["data"]["action_min"], device=device, dtype=dtype)
+    action_max = torch.tensor(yaml_config["data"]["action_max"], device=device, dtype=dtype)
+    return (action - action_min) / (action_max - action_min + 1e-8)
+
+
+def predict_action(model, device, yaml_config, img1, img2, text_embedding, mask, obs, act_hist):
     with torch.no_grad():
         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            img1, img2, obs, tac1, tac2 = preprocess(img1, img2, obs, tac1, tac2, yaml_config, device=device)
-            if use_task_condition:
-                task_idx = torch.tensor(task_idx, dtype=torch.long).unsqueeze(0).to(device)
-                action = model(img1, img2, tac1=tac1, tac2=tac2, task_idx=task_idx, obs=obs, act=None, training=False)
-            else:
-                imgs = torch.stack([img1, img2], dim=1)
-                action = model(imgs, None, prompt=text_embedding, attn_mask=mask, obs=obs, act=None, training=False)
+            img1, img2, obs = preprocess(img1, img2, obs, yaml_config, device=device)
+            imgs = torch.stack([img1, img2], dim=1)
+            action = model(imgs, None, prompt=text_embedding, attn_mask=mask, obs=obs, act=None, training=False, act_hist=act_hist)
         action = action.cpu().squeeze(0) # (1, chunksize, dim) --> (chunksize, dim)
         action = postprocess(action, yaml_config)  # (chunksize, dim)
         

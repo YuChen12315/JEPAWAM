@@ -15,17 +15,17 @@ Handshake (UTF-8 JSON text, identical to the DECO policy server):
 
 Inference request (binary):
     pack_frame(
-        {"task_idx": 1,
-         "buffers": [jpeg_bytes, state_bytes, tac1_bytes, tac2_bytes]},
-        [stereo_jpeg, state, left_tactile, right_tactile],
+        {"task_idx": 1},
+        [stereo_jpeg, state],
     )
 
 ``stereo_jpeg`` is a side-by-side BGR image as produced by OpenCV.  ``state``
-must use the same 28-D order as deploy_h1_save_v2.py:
-    left_arm(7), left_hand(6), right_arm(7), right_hand(6), head(2)
+uses float64 values in the 60-D OBS_FIELDS order:
+    dual_arm(14), head(2), left_hand(22), right_hand(22)
+The current contract has no tactile channels, so no tactile buffers are sent.
 
 Response (binary):
-    pack_frame({"shape": [chunk, 28], "buffers": [n]},
+    pack_frame({"shape": [chunk, 60]},
                [action_bytes])
 
 Example:
@@ -37,6 +37,7 @@ import argparse
 import asyncio
 import csv
 import json
+import logging
 import os
 import struct
 import sys
@@ -59,12 +60,22 @@ if _CODEBASE_ROOT not in sys.path:
     sys.path.insert(0, _CODEBASE_ROOT)
 
 from models import create_model
-from deploy.inference import predict_action
-from utils.action_monitor import ActionMonitor
+from deploy.inference import normalize_action, predict_action
+
+OBS_FIELDS = [('dual_arm.obs.arm_joint_pos', 14), ('dual_arm.obs.head_joint_pos', 2),
+              ('left_hand.obs.joint_pos', 22), ('right_hand.obs.joint_pos', 22)]
+ACTION_FIELDS = [('dual_arm.act.arm_ee_pose', 14), ('dual_arm.act.head_joint_pos', 2),
+                 ('left_hand.act.joint_pos', 22), ('right_hand.act.joint_pos', 22)]
+OBS_DIM = sum(width for _, width in OBS_FIELDS)
+ACTION_DIM = sum(width for _, width in ACTION_FIELDS)
+TACTILE_FIELDS = []
+CONTRACT = {'version': 2, 'observation_fields': [list(x) for x in OBS_FIELDS],
+            'action_fields': [list(x) for x in ACTION_FIELDS],
+            'alignment': 'recorded action[t] paired with observation[t]'}
 
 MAX_HEADER_BYTES = 64 * 1024
 
-TIMING_LOG_PATH = Path("/home/main3/yu/Omega_touch/tmp/stage1_timing.csv")
+TIMING_LOG_PATH = Path("./tmp/stage1_timing.csv")
 
 
 def _append_timing_log(func_name: str, elapsed: float, kind: str):
@@ -96,7 +107,7 @@ def timeit(func):
             finally:
                 elapsed = perf_counter() - start
                 print(f"[耗时] {func.__qualname__}: {elapsed:.6f} 秒", flush=True)
-                _append_timing_log(func.__qualname__, elapsed, "async")
+                # _append_timing_log(func.__qualname__, elapsed, "async")
 
         return async_wrapper
 
@@ -108,32 +119,13 @@ def timeit(func):
         finally:
             elapsed = perf_counter() - start
             print(f"[耗时] {func.__qualname__}: {elapsed:.6f} 秒", flush=True)
-            _append_timing_log(func.__qualname__, elapsed, "sync")
+            # _append_timing_log(func.__qualname__, elapsed, "sync")
 
     return wrapper
-
-
-def load_train_prompt(task_idx: int, tasks_json: str):
-    tasks_path = Path(tasks_json)
-    if not tasks_path.exists():
-        raise FileNotFoundError(
-            f"Training tasks.json not found: {tasks_path}. "
-            "Please provide --tasks-json."
-        )
-    tasks = json.loads(tasks_path.read_text(encoding="utf-8"))
-    key = str(task_idx).zfill(4)
-    if key in tasks:
-        return str(tasks[key])
-    if str(task_idx) in tasks:
-        return str(tasks[str(task_idx)])
-    raise KeyError(
-        f"Task id {task_idx} not found in {tasks_path}. "
-        "Please align task mapping with training settings."
-    )
     
-def load_task_latent(task_idx: int, t5_latent_dir: str):
+def load_task_latent(prompt: str, t5_latent_dir: str):
     latent_dir = Path(t5_latent_dir) 
-    latent_path = latent_dir / f"{str(task_idx).zfill(4)}.pt"
+    latent_path = latent_dir / prompt / "0000.pt"
     if not latent_path.exists():
         raise FileNotFoundError(f"Task latent not found: {latent_path}")
     latent = _safe_torch_load(latent_path)
@@ -157,21 +149,7 @@ def load_task_latent(task_idx: int, t5_latent_dir: str):
         raise ValueError(
             f"Latent token/mask mismatch: tokens {tuple(text_embedding.shape)} vs mask {tuple(mask.shape)}"
         )
-    return text_embedding, mask, latent_path
-
-def resolve_task_idx(task_name: str, json_path: str) -> int:
-    mapping_path = Path(json_path)
-    if not mapping_path.exists():
-        raise FileNotFoundError(f"task_name_to_idx.json not found under {json_path}")
-    mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
-    mapping = {str(k): int(v) for k, v in mapping.items()}
-    if task_name in mapping:
-        return mapping[task_name]
-    normalized = task_name.replace("_", " ").lower().strip()
-    for name, idx in mapping.items():
-        if name.replace("_", " ").lower().strip() == normalized:
-            return idx
-    raise KeyError(f"Task '{task_name}' not found in {mapping_path}")
+    return text_embedding, mask
 
 def pack_frame(header: dict, buffers: Iterable[bytes]) -> bytes:
     buffers = list(buffers)
@@ -226,7 +204,7 @@ def _safe_torch_load(path: Path):
 class CameraPreview:
     """Latest-frame mailbox; OpenCV GUI stays on the main event-loop thread."""
 
-    def __init__(self, output_dir: str = "/home/main3/yu/record/deco_task7", fps: float = 60.0, label: str = "deco_task7_stage1"):
+    def __init__(self, output_dir: str = "./tmp/record/test", fps: float = 60.0, label: str = "deco_task7_stage1"):
         self._lock = threading.Lock()
         self._frame = None
         self.output_dir = Path(output_dir)
@@ -317,10 +295,44 @@ class CameraPreview:
                 except cv2.error:
                     pass
 
+def validate_normalization_config(config: dict):
+    """Reject missing or incompatible statistics before loading the model."""
+    data = config["data"]
+    model = config["model"]
+    norm_type = data.get("norm_type")
+    if norm_type not in ("mean_std", "min_max"):
+        raise ValueError(f"unsupported data.norm_type: {norm_type!r}")
+    suffixes = ("mean", "std") if norm_type == "mean_std" else ("min", "max")
+    dimensions = {"action": int(model["action_dim"])}
+    if model.get("obs_state", True):
+        dimensions["observation"] = int(model["state_dim"])
+    errors = []
+    for prefix, dim in dimensions.items():
+        for suffix in suffixes:
+            key = f"{prefix}_{suffix}"
+            if key not in data:
+                errors.append(f"data.{key} is missing (expected {dim} values)")
+                continue
+            values = np.asarray(data[key], dtype=np.float64)
+            if values.shape != (dim,):
+                errors.append(f"data.{key}: expected shape ({dim},), got {values.shape}")
+            elif not np.isfinite(values).all():
+                errors.append(f"data.{key} contains non-finite values")
+            elif suffix == "std" and (values < 0).any():
+                errors.append(f"data.{key} contains negative standard deviations")
+    if errors:
+        raise ValueError(
+            "Invalid normalization statistics: " + "; ".join(errors)
+            + ". Export statistics from the checkpoint's training dataset in the "
+            "same observation/action channel order; do not pad or truncate them."
+        )
+
+
 class InferenceServer:
     def __init__(self, model_config_path: str, checkpoint: str = None):
         with open(model_config_path, "r", encoding="utf-8") as stream:
             self.config = yaml.safe_load(stream)
+        validate_normalization_config(self.config)
 
         model_cfg = dict(self.config['model'])
         model_name = self.config.get('model_name')
@@ -337,18 +349,16 @@ class InferenceServer:
             print(f"Warning: unexpected keys during stage1 checkpoint load: {len(unexpected)}")
 
         model_args = self.config["model"]
-        data_config = self.config["data"]
-        self.state_channels = data_config["state_channels"]
-        self.action_channels = data_config["action_channels"]
-        self.image_channels = data_config["image_channels"]
-        self.tactile_channels = data_config["tactile_channels"]
+        self._contract = {
+            "state_channels": [k for k, _ in OBS_FIELDS],
+            "image_channels": ["head_camera.obs.stereo"],
+            "tactile_channels": [],
+            "action_channels": [k for k, _ in ACTION_FIELDS],
+            "chunk_size": int(model_args["chunk_size"]), "action_dim": int(model_args["action_dim"]),
+        }
         self.chunk_size = int(model_args["chunk_size"])
         self.action_dim = int(model_args["action_dim"])
-        self.obs_dim = int(model_args.get("obs_dim", 28))
-        if self.obs_dim != 28:
-            raise ValueError(f"deploy_h1_save_v2 state layout is 28-D, config expects {self.obs_dim}")
-        if self.action_dim != 28:
-            raise ValueError(f"deploy_h1_save_v2 action layout is 28-D, config expects {self.action_dim}")
+        self.obs_dim = int(model_args.get("state_dim"))
 
         # CUDA model execution is deliberately serialized.  asyncio may serve
         # multiple sockets, but concurrent calls into one model can cause large
@@ -360,17 +370,11 @@ class InferenceServer:
         )
         self.preview = None  # optional CameraPreview instance, set by main() if --preview is used
         self.action_monitor = None
+        self.act_hist = None
 
     @property
     def contract(self):
-        return {
-            "state_channels": self.state_channels,
-            "action_channels": self.action_channels,
-            "image_channels": self.image_channels,
-            "tactile_channels": self.tactile_channels,
-            "chunk_size": self.chunk_size,
-            "action_dim": self.action_dim,
-        }
+        return self._contract
 
     def check_hello(self, hello: dict):
         """Use the same channel availability check as the DECO server."""
@@ -378,11 +382,15 @@ class InferenceServer:
         act_available = set(hello.get("act", []))
         missing = [
             channel
-            for channel in self.state_channels + self.tactile_channels + self.image_channels
+            for channel in (
+                self.contract["state_channels"]
+                + self.contract["tactile_channels"]
+                + self.contract["image_channels"]
+            )
             if channel not in obs_available
         ]
         missing += [
-            channel for channel in self.action_channels if channel not in act_available
+            channel for channel in self.contract["action_channels"] if channel not in act_available
         ]
         if missing:
             return f"节点通道不满足 policy 所需 (缺: {missing})"
@@ -390,11 +398,11 @@ class InferenceServer:
 
     @timeit
     def predict(self, header: dict, buffers: list[bytes], task_text_embedding, task_mask) -> np.ndarray:
-        if len(buffers) != 4:
+        if len(buffers) != 2:
             raise ValueError(
-                "expected [stereo_jpeg, state, left_tactile, right_tactile]"
+                "expected [stereo_jpeg, state] (contract has no tactile channels)"
             )
-        jpeg_buffer, state_buffer, _tactile1_buffer, _tactile2_buffer = buffers
+        jpeg_buffer, state_buffer = buffers
 
         stereo = cv2.imdecode(np.frombuffer(jpeg_buffer, np.uint8), cv2.IMREAD_COLOR)
         if stereo is None:
@@ -409,30 +417,38 @@ class InferenceServer:
         if state.size != self.obs_dim:
             raise ValueError(f"expected {self.obs_dim} state values, got {state.size}")
 
-        left_tac = np.frombuffer(_tactile1_buffer, dtype=np.float64)
-        right_tac = np.frombuffer(_tactile2_buffer, dtype=np.float64)
-
-        task_idx = int(header.get("task_idx", 0))
-        if not 0 <= task_idx <= 7:
-            raise ValueError(f"task_idx must be in [0, 7], got {task_idx}")
-
         middle = width // 2
         img1 = cv2.cvtColor(stereo[:, :middle], cv2.COLOR_BGR2RGB)
         img2 = cv2.cvtColor(stereo[:, middle:], cv2.COLOR_BGR2RGB)
 
+        # Cold-start: approximate past actions with the current robot state tiled
+        # over hist_len (== chunk_size). Subsequent steps reuse the last prediction.
+        if self.act_hist is None:
+            if state.size != self.action_dim:
+                raise ValueError(
+                    "cold-start act_hist from state requires state_dim == action_dim, "
+                    f"got state={state.size}, action_dim={self.action_dim}"
+                )
+            state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device)
+            act0 = normalize_action(state_t, self.config)
+            self.act_hist = act0.view(1, 1, -1).expand(1, self.chunk_size, -1).contiguous()
+
         action = predict_action(
-                self.model,
-                self.device,
-                self.config,
-                img1,
-                img2,
-                task_text_embedding,
-                task_mask,
-                obs=state,
-                task_idx=task_idx,
-                tac1=left_tac,
-                tac2=right_tac
-            )
+            self.model,
+            self.device,
+            self.config,
+            img1,
+            img2,
+            task_text_embedding,
+            task_mask,
+            obs=state,
+            act_hist=self.act_hist,
+        )
+        # Keep act_hist in normalized action space for the next query.
+        self.act_hist = normalize_action(
+            action.detach().to(device=self.device, dtype=torch.float32), self.config
+        ).unsqueeze(0)
+
         action = action.detach().cpu().numpy().astype("<f4", copy=False)
         expected = (self.chunk_size, self.action_dim)
         if action.shape != expected:
@@ -458,6 +474,8 @@ async def handle_connection(websocket, core: InferenceServer, task_text_embeddin
 
         await websocket.send(json.dumps({"ok": True, "contract": core.contract}))
         print(f"[policy_server] client connected: {peer}")
+        # New session always cold-starts act_hist from the first state.
+        core.act_hist = None
 
         async for message in websocket:
             try:
@@ -471,6 +489,9 @@ async def handle_connection(websocket, core: InferenceServer, task_text_embeddin
                     )
                 )
             except Exception as exc:
+                logging.getLogger(__name__).exception(
+                    "[policy_server] inference failed for %s", peer
+                )
                 await websocket.send(json.dumps({"ok": False, "error": str(exc)}))
     except Exception as exc:
         try:
@@ -483,23 +504,18 @@ async def handle_connection(websocket, core: InferenceServer, task_text_embeddin
 
 async def main(args):
     config_path = args.model_config
-    task_idx = resolve_task_idx(args.task_name, args.task_to_idx_json)
-    task_text_embedding, task_mask, latent_path = load_task_latent(task_idx, t5_latent_dir=args.t5_latent_dir)
+    task_text_embedding, task_mask = load_task_latent(args.task_name, t5_latent_dir=args.t5_latent_dir)
     
     if not os.path.isabs(config_path):
         config_path = os.path.join(_CODEBASE_ROOT, config_path)
     core = InferenceServer(config_path, checkpoint=args.checkpoint)
     preview_task = None
     if args.preview:
-        core.preview = CameraPreview(label="deco_task7_stage1")
+        core.preview = CameraPreview(output_dir=args.video_output_dir, label="test")
         preview_task = asyncio.create_task(core.preview.run())
     task_text_embedding = task_text_embedding.to(core.device)
     task_mask = task_mask.to(device=core.device, dtype=torch.bool)
     try:
-        core.action_monitor = ActionMonitor(
-            dims=(0,1,2,9,10,11), action_dim=core.action_dim,
-            history=300, refresh_ms=100, fps=30.0,
-        )
         async with websockets.serve(
             lambda websocket: handle_connection(websocket, core, task_text_embedding, task_mask),
             args.host,
@@ -527,14 +543,13 @@ async def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="DECO WebSocket policy server")
-    parser.add_argument("--model-config", default="/home/main3/yu/Omega_touch/logs/deco_task7/config.yaml")
-    parser.add_argument("--checkpoint", type=str, default="logs/deco_task7/deco_dino_80m_task7_epoch_500_loss_0.014794.pth", help="Stage1 checkpoint path")
+    parser.add_argument("--model-config", default="logs/tabero_JEPAWM_dino_qformer_tabero/config.yaml")
+    parser.add_argument("--checkpoint", type=str, default="logs/tabero_JEPAWM_dino_qformer_tabero/tabero_JEPAWM_dino_qformer_tabero_epoch_200_loss_0.010611.pth", help="Stage1 checkpoint path")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--max-message-mb", type=int, default=20)
-    parser.add_argument("--t5-latent-dir", type=str, default="/home/main3/yu/Omega_touch/dataset/task4/t5_latent", help="Directory of pre-encoded task latents")
-    parser.add_argument("--task_name", type=str, default=str("Mount_the_white_cylindrical_part_7_onto_the_green_cylindrical_part_7"), help="Uni task module name, e.g.")
-    parser.add_argument("--tasks-json", type=str, default="/home/main3/yu/Omega_touch/dataset/task4/tasks.json", help="Training tasks mapping json")
-    parser.add_argument("--task-to-idx-json", type=str, default="/home/main3/yu/Omega_touch/dataset/task4/task_name_to_idx.json", help="Training task to idx json")
+    parser.add_argument("--t5-latent-dir", type=str, default="/home/loco1/yu/Omega-Touch/logs/deco200/t5_latent", help="Directory of pre-encoded task latents")
+    parser.add_argument("--task_name", type=str, default=str("G82"), help="Uni task module name, e.g.")
     parser.add_argument("--preview", action="store_true", help="show received stereo frames in a local desktop window")
+    parser.add_argument("--video_output_dir", type=str, default=str("G82"), help=" ")
     asyncio.run(main(parser.parse_args()))

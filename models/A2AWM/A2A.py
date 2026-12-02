@@ -81,7 +81,7 @@ class A2AWM(nn.Module):
         act_dim,
         state_dim,
         chunk_size,
-        obs_state=False,
+        obs_state=True,
         inf_step=6,
         num_attn_blocks=6,
         heads=8,
@@ -212,8 +212,7 @@ class A2AWM(nn.Module):
             obs_emb = None
 
         if training:
-            if act_hist is None:
-                raise ValueError("A2AWM training requires act_hist")
+            assert act_hist is not None, "A2AWM training requires act_hist"
             if img_ts is None or img_ts.shape != imgs.shape:
                 raise ValueError(
                     f"img_ts shape must match imgs; got {None if img_ts is None else tuple(img_ts.shape)}"
@@ -269,8 +268,7 @@ class A2AWM(nn.Module):
             }
 
         # Inference: integrate latent ODE from history encoding.
-        if act_hist is None:
-            raise ValueError("A2AWM inference requires act_hist")
+        assert act_hist is not None, "A2AWM inference requires act_hist"
         sample = self._euler_sample(
             feat=feat,
             prompt=prompt,
