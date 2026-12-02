@@ -204,7 +204,7 @@ def _safe_torch_load(path: Path):
 class CameraPreview:
     """Latest-frame mailbox; OpenCV GUI stays on the main event-loop thread."""
 
-    def __init__(self, output_dir: str = "./tmp/record/test", fps: float = 60.0, label: str = "deco_task7_stage1"):
+    def __init__(self, output_dir: str = "/home/main3/yu/record/deco_task7", fps: float = 30.0, label: str = "deco_task7_stage2"):
         self._lock = threading.Lock()
         self._frame = None
         self.output_dir = Path(output_dir)
@@ -213,6 +213,7 @@ class CameraPreview:
         self.label = label
         self.writer = None
         self.record_path = None
+        self.reset_handler = None
 
     def update(self, frame):
         with self._lock:
@@ -282,6 +283,10 @@ class CameraPreview:
                     await asyncio.sleep(1 / 30)
                     continue
                 key = cv2.waitKey(1) & 0xFF
+                if key in (ord("r"), ord("R")):
+                    if self.reset_handler is not None:
+                        self.reset_handler()
+                        print("[policy_server] manual reset triggered by keyboard (R)", flush=True)
                 if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                     break
                 await asyncio.sleep(1 / 30)
@@ -294,6 +299,7 @@ class CameraPreview:
                     cv2.destroyWindow(title)
                 except cv2.error:
                     pass
+
 
 def validate_normalization_config(config: dict):
     """Reject missing or incompatible statistics before loading the model."""
@@ -421,17 +427,12 @@ class InferenceServer:
         img1 = cv2.cvtColor(stereo[:, :middle], cv2.COLOR_BGR2RGB)
         img2 = cv2.cvtColor(stereo[:, middle:], cv2.COLOR_BGR2RGB)
 
-        # Cold-start: approximate past actions with the current robot state tiled
+        # Cold-start: approximate past actions with the zeros tensor
         # over hist_len (== chunk_size). Subsequent steps reuse the last prediction.
         if self.act_hist is None:
-            if state.size != self.action_dim:
-                raise ValueError(
-                    "cold-start act_hist from state requires state_dim == action_dim, "
-                    f"got state={state.size}, action_dim={self.action_dim}"
-                )
-            state_t = torch.as_tensor(state, dtype=torch.float32, device=self.device)
-            act0 = normalize_action(state_t, self.config)
-            self.act_hist = act0.view(1, 1, -1).expand(1, self.chunk_size, -1).contiguous()
+            self.act_hist = torch.zeros(
+                1, self.chunk_size, self.action_dim, device=self.device, dtype=torch.float32
+            )
 
         action = predict_action(
             self.model,
@@ -456,6 +457,15 @@ class InferenceServer:
         if self.action_monitor is not None:
             self.action_monitor.update(action)
         return action
+
+    def reset(self):
+        if hasattr(self.model, "_reset"):
+            self.model._reset()
+            print("[policy_server] model reset via keyboard", flush=True)
+        else:
+            raise AttributeError("model does not implement _reset()")
+        self.act_hist = None
+        print("[policy_server] act_hist reset", flush=True)
 
 
 async def handle_connection(websocket, core: InferenceServer, task_text_embedding, task_mask):
@@ -512,6 +522,7 @@ async def main(args):
     preview_task = None
     if args.preview:
         core.preview = CameraPreview(output_dir=args.video_output_dir, label="test")
+        core.preview.reset_handler = core.reset
         preview_task = asyncio.create_task(core.preview.run())
     task_text_embedding = task_text_embedding.to(core.device)
     task_mask = task_mask.to(device=core.device, dtype=torch.bool)
@@ -549,7 +560,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--max-message-mb", type=int, default=20)
     parser.add_argument("--t5-latent-dir", type=str, default="/home/loco1/yu/Omega-Touch/logs/deco200/t5_latent", help="Directory of pre-encoded task latents")
-    parser.add_argument("--task_name", type=str, default=str("G82"), help="Uni task module name, e.g.")
+    parser.add_argument("--task_name", type=str, default=str("G81"), help="Uni task module name, e.g.")
     parser.add_argument("--preview", action="store_true", help="show received stereo frames in a local desktop window")
-    parser.add_argument("--video_output_dir", type=str, default=str("G82"), help=" ")
+    parser.add_argument("--video_output_dir", type=str, default=str("./tmp/record/G81"), help=" ")
     asyncio.run(main(parser.parse_args()))
