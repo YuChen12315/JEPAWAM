@@ -82,7 +82,7 @@ class A2AWM(nn.Module):
         state_dim,
         chunk_size,
         obs_state=True,
-        inf_step=6,
+        inf_step=5,
         num_attn_blocks=6,
         heads=8,
         dim=512,

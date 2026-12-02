@@ -15,7 +15,7 @@ Handshake (UTF-8 JSON text, identical to the DECO policy server):
 
 Inference request (binary):
     pack_frame(
-        {"task_idx": 1},
+        {"task_idx": 1, "n_executed": 32},
         [stereo_jpeg, state],
     )
 
@@ -23,6 +23,10 @@ Inference request (binary):
 uses float64 values in the 60-D OBS_FIELDS order:
     dual_arm(14), head(2), left_hand(22), right_hand(22)
 The current contract has no tactile channels, so no tactile buffers are sent.
+
+``n_executed`` / ``select_action`` (optional) is how many steps of the *previous*
+predicted chunk the client actually ran. The server slides ``act_hist`` by that
+many steps (default ``chunk_size``). A2AWM does not use temporal ensembling.
 
 Response (binary):
     pack_frame({"shape": [chunk, 60]},
@@ -363,8 +367,13 @@ class InferenceServer:
             "chunk_size": int(model_args["chunk_size"]), "action_dim": int(model_args["action_dim"]),
         }
         self.chunk_size = int(model_args["chunk_size"])
+        self.hist_len = int(model_args.get("hist_len", self.chunk_size))
         self.action_dim = int(model_args["action_dim"])
         self.obs_dim = int(model_args.get("state_dim"))
+        if self.hist_len != self.chunk_size:
+            raise ValueError(
+                f"deploy assumes hist_len == chunk_size, got {self.hist_len} vs {self.chunk_size}"
+            )
 
         # CUDA model execution is deliberately serialized.  asyncio may serve
         # multiple sockets, but concurrent calls into one model can cause large
@@ -372,11 +381,14 @@ class InferenceServer:
         self.inference_lock = asyncio.Lock()
         print(
             f"[policy_server] loaded on {self.device}; "
-            f"chunk={self.chunk_size}, obs_dim={self.obs_dim}, action_dim={self.action_dim}"
+            f"chunk={self.chunk_size}, hist={self.hist_len}, "
+            f"obs_dim={self.obs_dim}, action_dim={self.action_dim}"
         )
         self.preview = None  # optional CameraPreview instance, set by main() if --preview is used
         self.action_monitor = None
         self.act_hist = None
+        self._last_norm_chunk = None  # [chunk, act_dim] normalized
+        self._episode_step = 0
 
     @property
     def contract(self):
@@ -402,6 +414,37 @@ class InferenceServer:
             return f"节点通道不满足 policy 所需 (缺: {missing})"
         return None
 
+    def _reset_act_hist(self):
+        self.act_hist = None
+        self._last_norm_chunk = None
+        self._episode_step = 0
+
+    def _n_executed_from_header(self, header: dict) -> int:
+        raw = header.get("n_executed", header.get("select_action", self.chunk_size))
+        try:
+            n = int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid n_executed/select_action: {raw!r}") from exc
+        if n < 1:
+            raise ValueError(f"n_executed must be >= 1, got {n}")
+        return max(1, min(n, self.chunk_size))
+
+    def _advance_hist_from_last_chunk(self, n_executed: int) -> None:
+        """Slide act_hist by the previously executed prefix of the last prediction."""
+        if self.act_hist is None or self._last_norm_chunk is None:
+            return
+        n = max(1, min(int(n_executed), int(self._last_norm_chunk.shape[0])))
+        hist = self.act_hist
+        for i in range(n):
+            step = self._last_norm_chunk[i : i + 1].to(device=self.device, dtype=hist.dtype)
+            hist = torch.cat((hist[:, 1:], step.view(1, 1, self.action_dim)), dim=1)
+        self.act_hist = hist
+
+    def _to_norm_chunk(self, action_phys: torch.Tensor) -> torch.Tensor:
+        return normalize_action(
+            action_phys.detach().to(device=self.device, dtype=torch.float32), self.config
+        )
+
     @timeit
     def predict(self, header: dict, buffers: list[bytes], task_text_embedding, task_mask) -> np.ndarray:
         if len(buffers) != 2:
@@ -419,7 +462,7 @@ class InferenceServer:
         if height <= 0 or width <= 0 or width % 2:
             raise ValueError(f"invalid side-by-side stereo image shape: {stereo.shape}")
 
-        state = np.frombuffer(state_buffer, dtype=np.float64)
+        state = np.frombuffer(state_buffer, dtype=np.float64).copy()
         if state.size != self.obs_dim:
             raise ValueError(f"expected {self.obs_dim} state values, got {state.size}")
 
@@ -427,12 +470,16 @@ class InferenceServer:
         img1 = cv2.cvtColor(stereo[:, :middle], cv2.COLOR_BGR2RGB)
         img2 = cv2.cvtColor(stereo[:, middle:], cv2.COLOR_BGR2RGB)
 
-        # Cold-start: approximate past actions with the zeros tensor
-        # over hist_len (== chunk_size). Subsequent steps reuse the last prediction.
+        n_executed = self._n_executed_from_header(header)
+        # EE pose is unavailable in state (joints only). Cold-start with zeros,
+        # then episode-start front-fill with the first predicted action (matches
+        # dataset padding). Later queries slide by n_executed like eval.
         if self.act_hist is None:
             self.act_hist = torch.zeros(
-                1, self.chunk_size, self.action_dim, device=self.device, dtype=torch.float32
+                1, self.hist_len, self.action_dim, device=self.device, dtype=torch.float32
             )
+        else:
+            self._advance_hist_from_last_chunk(n_executed)
 
         action = predict_action(
             self.model,
@@ -445,10 +492,31 @@ class InferenceServer:
             obs=state,
             act_hist=self.act_hist,
         )
-        # Keep act_hist in normalized action space for the next query.
-        self.act_hist = normalize_action(
-            action.detach().to(device=self.device, dtype=torch.float32), self.config
-        ).unsqueeze(0)
+        norm_chunk = self._to_norm_chunk(action)
+
+        if self._episode_step == 0:
+            first = norm_chunk[0]
+            self.act_hist = (
+                first.view(1, 1, self.action_dim)
+                .expand(1, self.hist_len, self.action_dim)
+                .contiguous()
+                .clone()
+            )
+            action = predict_action(
+                self.model,
+                self.device,
+                self.config,
+                img1,
+                img2,
+                task_text_embedding,
+                task_mask,
+                obs=state,
+                act_hist=self.act_hist,
+            )
+            norm_chunk = self._to_norm_chunk(action)
+
+        self._last_norm_chunk = norm_chunk.detach().float().cpu()
+        self._episode_step += 1
 
         action = action.detach().cpu().numpy().astype("<f4", copy=False)
         expected = (self.chunk_size, self.action_dim)
@@ -462,9 +530,7 @@ class InferenceServer:
         if hasattr(self.model, "_reset"):
             self.model._reset()
             print("[policy_server] model reset via keyboard", flush=True)
-        else:
-            raise AttributeError("model does not implement _reset()")
-        self.act_hist = None
+        self._reset_act_hist()
         print("[policy_server] act_hist reset", flush=True)
 
 
@@ -484,8 +550,8 @@ async def handle_connection(websocket, core: InferenceServer, task_text_embeddin
 
         await websocket.send(json.dumps({"ok": True, "contract": core.contract}))
         print(f"[policy_server] client connected: {peer}")
-        # New session always cold-starts act_hist from the first state.
-        core.act_hist = None
+        # New session always cold-starts act_hist (zeros + first-action front-fill).
+        core._reset_act_hist()
 
         async for message in websocket:
             try:
