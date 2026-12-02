@@ -1,0 +1,52 @@
+model_name: JEPAWM
+model:
+  series_name: dino_qformer_posttrain
+  action_dim: 12
+  state_dim: 16
+  chunk_size: 16
+  hist_len: 16
+  num_attn_blocks: 12
+  inf_step: 5
+  heads: 8
+  dim: 768
+  latent_dim: 768
+  hist_noise_std: 0.02
+  lambda_fm: 1.0
+  lambda_ae: 0.5
+  lambda_ic: 1.0
+  lambda_ic0: 0.5
+  lambda_jepa: 0.1
+  rope_axes_dim: [256, 256]
+  num_queries: 64
+  qformer_layers: 4
+  ema_rho: 0.995
+  freeze_backbone: true
+  n_imgs: 2
+  prompt_dim: 768
+  train_stage: posttrain
+  # fixed: freeze EMA teacher after sync; follow: keep slow EMA updates
+  ema_mode: fixed
+  # Fill after pretrain finishes, e.g. ./logs/robocasa_jepa_pretrain_JEPAWM_dino_qformer_pretrain/best.pth
+  pretrain_model_path: false
+
+data:
+  # Target held-out kitchens (atomic + composite)
+  data_dir: /root/.cache/modelscope/datasets/nv-community--robocasa365-datasets/snapshots/master/target
+  include_tasks: null
+  t5_latent_dir: t5_latent
+
+  image_keys:
+    - observation.images.robot0_agentview_left
+    - observation.images.robot0_eye_in_hand
+  state_key: observation.state
+  action_key: action
+
+  return_history: false
+  return_act_hist: true
+  hist_len: 16
+  video_backend: pyav
+  train_split: 0.95
+  norm_type: 'mean_std'
+  img_size: [256, 256]
+  img_mean: [0.485, 0.456, 0.406]
+  img_std: [0.229, 0.224, 0.225]

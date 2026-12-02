@@ -1,0 +1,110 @@
+============================================================
+POLICY EVALUATION SUMMARY (FIRM vs GENTLE)
+============================================================
+
+Configuration:
+  Policy Model: jepawm
+  Model Config: /home/yu/yu_workspace/A2A/config/JEPAWM_tabero.yaml
+  Checkpoint: /home/yu/yu_workspace/A2A/logs/tabero_JEPAWM_dino_qformer_tabero/tabero_JEPAWM_dino_qformer_tabero_epoch_200_loss_0.010611.pth
+  Control Mode: tactile
+  compare_firm_gentle: True
+  firm_adverbs: ['firmly', 'tightly']
+  gentle_adverbs: ['gently', 'softly']
+  Experiments per task (per group): 50
+  Prompt seed: 0
+  Timestamp: 2026-11-29 15:54:11
+
+============================================================
+GROUP: FIRM
+============================================================
+  Sampling pool: ['firmly', 'tightly']
+  Suite mean SR: 93.56% (9/9 tasks)
+  Suite mean AG_meas (squeeze_avg_meas): 14.9571
+  Suite mean MG_meas (squeeze_max_meas): 33.1113
+
+  [libero_object task 0] pick_up_the_alphabet_soup_and_place_it_in_the_basket: 98.00% (49/50)
+    AG_pred=15.1006 AG_meas=10.3961 MG_pred=33.8145 MG_meas=25.0591
+  [libero_object task 1] pick_up_the_cream_cheese_and_place_it_in_the_basket: 98.00% (49/50)
+    AG_pred=19.3169 AG_meas=19.1660 MG_pred=48.7118 MG_meas=46.4199
+  [libero_object task 2] pick_up_the_salad_dressing_and_place_it_in_the_basket: 94.00% (47/50)
+    AG_pred=8.6276 AG_meas=5.6259 MG_pred=19.3622 MG_meas=14.3162
+  [libero_object task 3] pick_up_the_bbq_sauce_and_place_it_in_the_basket: 80.00% (40/50)
+    AG_pred=8.0969 AG_meas=3.2573 MG_pred=20.7948 MG_meas=8.9171
+  [libero_object task 5] pick_up_the_tomato_sauce_and_place_it_in_the_basket: 92.00% (46/50)
+    AG_pred=24.1078 AG_meas=23.1685 MG_pred=60.1355 MG_meas=58.2443
+  [libero_object task 6] pick_up_the_butter_and_place_it_in_the_basket: 92.00% (46/50)
+    AG_pred=20.2778 AG_meas=18.5480 MG_pred=42.2912 MG_meas=35.8133
+  [libero_object task 7] pick_up_the_milk_and_place_it_in_the_basket: 90.00% (45/50)
+    AG_pred=19.0270 AG_meas=17.1730 MG_pred=36.3719 MG_meas=33.5373
+  [libero_object task 8] pick_up_the_chocolate_pudding_and_place_it_in_the_basket: 98.00% (49/50)
+    AG_pred=28.8929 AG_meas=29.6581 MG_pred=59.5759 MG_meas=57.8863
+  [libero_object task 9] pick_up_the_orange_juice_and_place_it_in_the_basket: 100.00% (50/50)
+    AG_pred=12.1300 AG_meas=7.6208 MG_pred=27.7114 MG_meas=17.8085
+
+
+=== firm group metrics ===
+
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+| task id  | success_rate | squeeze_avg_pred | squeeze_avg_meas | squeeze_max_pred | squeeze_max_meas | ap_avg_pred | ap_avg_meas | ap_max_pred | ap_max_meas |
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+| object 0 |     0.98     |     15.1006      |     10.3961      |     33.8145      |     25.0591      |   3.5279    |   2.7208    |   12.7161   |   10.8505   |
+| object 1 |     0.98     |     19.3169      |     19.1660      |     48.7118      |     46.4199      |   0.6644    |   0.6797    |   3.1983    |   3.3734    |
+| object 2 |     0.94     |      8.6276      |      5.6259      |     19.3622      |     14.3162      |   1.0446    |   1.2306    |   4.8738    |   9.3444    |
+| object 3 |     0.80     |      8.0969      |      3.2573      |     20.7948      |      8.9171      |   0.5873    |   0.4334    |   3.3649    |   3.9804    |
+| object 5 |     0.92     |     24.1078      |     23.1685      |     60.1355      |     58.2443      |   2.0521    |   2.6766    |   9.9468    |   13.3709   |
+| object 6 |     0.92     |     20.2778      |     18.5480      |     42.2912      |     35.8133      |   0.8365    |   1.6512    |   2.3041    |   4.7460    |
+| object 7 |     0.90     |     19.0270      |     17.1730      |     36.3719      |     33.5373      |   3.1060    |   3.4703    |   10.2635   |   12.1065   |
+| object 8 |     0.98     |     28.8929      |     29.6581      |     59.5759      |     57.8863      |   1.0194    |   1.0852    |   2.4335    |   2.8738    |
+| object 9 |     1.00     |     12.1300      |      7.6208      |     27.7114      |     17.8085      |   2.6531    |   1.5618    |   6.8903    |   8.0052    |
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+
+============================================================
+GROUP: GENTLE
+============================================================
+  Sampling pool: ['gently', 'softly']
+  Suite mean SR: 90.44% (9/9 tasks)
+  Suite mean AG_meas (squeeze_avg_meas): 5.0824
+  Suite mean MG_meas (squeeze_max_meas): 12.6457
+
+  [libero_object task 0] pick_up_the_alphabet_soup_and_place_it_in_the_basket: 90.00% (45/50)
+    AG_pred=5.8119 AG_meas=5.8176 MG_pred=14.0447 MG_meas=14.3459
+  [libero_object task 1] pick_up_the_cream_cheese_and_place_it_in_the_basket: 88.00% (44/50)
+    AG_pred=5.3570 AG_meas=6.1032 MG_pred=13.7837 MG_meas=16.0997
+  [libero_object task 2] pick_up_the_salad_dressing_and_place_it_in_the_basket: 96.00% (48/50)
+    AG_pred=3.9697 AG_meas=4.2211 MG_pred=9.7789 MG_meas=11.2216
+  [libero_object task 3] pick_up_the_bbq_sauce_and_place_it_in_the_basket: 82.00% (41/50)
+    AG_pred=2.6393 AG_meas=1.1452 MG_pred=6.5937 MG_meas=3.5483
+  [libero_object task 5] pick_up_the_tomato_sauce_and_place_it_in_the_basket: 96.00% (48/50)
+    AG_pred=5.3737 AG_meas=5.2268 MG_pred=14.5768 MG_meas=15.0722
+  [libero_object task 6] pick_up_the_butter_and_place_it_in_the_basket: 92.00% (46/50)
+    AG_pred=5.6361 AG_meas=6.3770 MG_pred=12.3097 MG_meas=15.2560
+  [libero_object task 7] pick_up_the_milk_and_place_it_in_the_basket: 94.00% (47/50)
+    AG_pred=5.7640 AG_meas=5.2195 MG_pred=11.8744 MG_meas=10.9907
+  [libero_object task 8] pick_up_the_chocolate_pudding_and_place_it_in_the_basket: 98.00% (49/50)
+    AG_pred=8.0507 AG_meas=9.5831 MG_pred=17.1367 MG_meas=21.9948
+  [libero_object task 9] pick_up_the_orange_juice_and_place_it_in_the_basket: 78.00% (39/50)
+    AG_pred=2.9481 AG_meas=2.0483 MG_pred=7.1714 MG_meas=5.2825
+
+
+=== gentle group metrics ===
+
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+| task id  | success_rate | squeeze_avg_pred | squeeze_avg_meas | squeeze_max_pred | squeeze_max_meas | ap_avg_pred | ap_avg_meas | ap_max_pred | ap_max_meas |
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+| object 0 |     0.90     |      5.8119      |      5.8176      |     14.0447      |     14.3459      |   1.1276    |   0.6999    |   3.8125    |   6.6565    |
+| object 1 |     0.88     |      5.3570      |      6.1032      |     13.7837      |     16.0997      |   0.2351    |   0.2566    |   1.1673    |   2.4104    |
+| object 2 |     0.96     |      3.9697      |      4.2211      |      9.7789      |     11.2216      |   0.2134    |   0.2519    |   1.0575    |   2.6899    |
+| object 3 |     0.82     |      2.6393      |      1.1452      |      6.5937      |      3.5483      |   0.3240    |   0.2217    |   1.2070    |   3.1323    |
+| object 5 |     0.96     |      5.3737      |      5.2268      |     14.5768      |     15.0722      |   1.0483    |   0.7907    |   4.4430    |   5.8101    |
+| object 6 |     0.92     |      5.6361      |      6.3770      |     12.3097      |     15.2560      |   0.2293    |   0.5551    |   0.7121    |   2.2734    |
+| object 7 |     0.94     |      5.7640      |      5.2195      |     11.8744      |     10.9907      |   1.1846    |   1.0943    |   5.0615    |   4.8447    |
+| object 8 |     0.98     |      8.0507      |      9.5831      |     17.1367      |     21.9948      |   0.2941    |   0.3097    |   0.8615    |   1.7371    |
+| object 9 |     0.78     |      2.9481      |      2.0483      |      7.1714      |      5.2825      |   0.6058    |   0.4278    |   2.6142    |   3.1148    |
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+
+============================================================
+FIRM vs GENTLE COMPARISON
+============================================================
+  firm: SR=93.5556%  AG_meas=14.9571  MG_meas=33.1113
+  gentle: SR=90.4444%  AG_meas=5.0824  MG_meas=12.6457
+

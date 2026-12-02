@@ -1,0 +1,60 @@
+============================================================
+POLICY EVALUATION SUMMARY (FIRM vs GENTLE)
+============================================================
+
+Configuration:
+  Policy Model: jepawm
+  Model Config: /home/yu/yu_workspace/A2A/config/JEPAWM_tabero.yaml
+  Checkpoint: /home/yu/yu_workspace/A2A/logs/tabero_JEPAWM_dino_qformer_tabero/tabero_JEPAWM_dino_qformer_tabero_epoch_200_loss_0.010611.pth
+  Control Mode: tactile
+  compare_firm_gentle: False
+  firm_adverbs: ['firmly', 'tightly']
+  gentle_adverbs: ['gently', 'softly']
+  Experiments per task (per group): 1
+  Prompt seed: 0
+  Timestamp: 2026-11-29 13:11:03
+
+============================================================
+GROUP: CUSTOM
+============================================================
+  Sampling pool: ['firmly']
+  Suite mean SR: 100.00% (9/9 tasks)
+  Suite mean AG_meas (squeeze_avg_meas): 14.5829
+  Suite mean MG_meas (squeeze_max_meas): 32.2718
+
+  [libero_object task 0] pick_up_the_alphabet_soup_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=15.2236 AG_meas=3.6566 MG_pred=36.7518 MG_meas=7.9837
+  [libero_object task 1] pick_up_the_cream_cheese_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=20.2941 AG_meas=18.9860 MG_pred=51.8147 MG_meas=45.4918
+  [libero_object task 2] pick_up_the_salad_dressing_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=18.5977 AG_meas=5.2802 MG_pred=37.1305 MG_meas=26.0442
+  [libero_object task 3] pick_up_the_bbq_sauce_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=3.7837 AG_meas=0.8044 MG_pred=27.5825 MG_meas=7.3828
+  [libero_object task 5] pick_up_the_tomato_sauce_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=15.0443 AG_meas=7.8747 MG_pred=39.8948 MG_meas=20.1496
+  [libero_object task 6] pick_up_the_butter_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=18.6896 AG_meas=21.3140 MG_pred=38.4831 MG_meas=40.7531
+  [libero_object task 7] pick_up_the_milk_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=15.7765 AG_meas=16.5597 MG_pred=30.6701 MG_meas=33.3477
+  [libero_object task 8] pick_up_the_chocolate_pudding_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=30.7237 AG_meas=30.0229 MG_pred=61.1293 MG_meas=57.0948
+  [libero_object task 9] pick_up_the_orange_juice_and_place_it_in_the_basket: 100.00% (1/1)
+    AG_pred=23.0575 AG_meas=26.7479 MG_pred=46.1754 MG_meas=52.1984
+
+
+=== custom group metrics ===
+
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+| task id  | success_rate | squeeze_avg_pred | squeeze_avg_meas | squeeze_max_pred | squeeze_max_meas | ap_avg_pred | ap_avg_meas | ap_max_pred | ap_max_meas |
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+| object 0 |     1.00     |     15.2236      |      3.6566      |     36.7518      |      7.9837      |   1.8668    |   4.2679    |   11.3850   |   10.0539   |
+| object 1 |     1.00     |     20.2941      |     18.9860      |     51.8147      |     45.4918      |   0.8507    |   0.7099    |   2.6564    |   1.8053    |
+| object 2 |     1.00     |     18.5977      |      5.2802      |     37.1305      |     26.0442      |   0.6355    |   2.5931    |   6.2572    |   5.9013    |
+| object 3 |     1.00     |      3.7837      |      0.8044      |     27.5825      |      7.3828      |   0.4498    |   0.1500    |   1.9119    |   7.0512    |
+| object 5 |     1.00     |     15.0443      |      7.8747      |     39.8948      |     20.1496      |   2.5389    |   11.6813   |   15.1591   |   32.3710   |
+| object 6 |     1.00     |     18.6896      |     21.3140      |     38.4831      |     40.7531      |   0.8122    |   1.0794    |   2.4362    |   2.2159    |
+| object 7 |     1.00     |     15.7765      |     16.5597      |     30.6701      |     33.3477      |   1.0379    |   2.0884    |   2.3597    |   8.4007    |
+| object 8 |     1.00     |     30.7237      |     30.0229      |     61.1293      |     57.0948      |   1.1188    |   0.9651    |   2.3308    |   1.9694    |
+| object 9 |     1.00     |     23.0575      |     26.7479      |     46.1754      |     52.1984      |   1.5782    |   1.8311    |   6.7104    |   8.3630    |
++----------+--------------+------------------+------------------+------------------+------------------+-------------+-------------+-------------+-------------+
+

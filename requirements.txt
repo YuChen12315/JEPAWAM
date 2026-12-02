@@ -1,0 +1,51 @@
+# Training and inference environment.
+# Tested with Python 3.10, PyTorch 2.11.0+cu128, CUDA 12.8
+# (RTX 4090 and RTX 5090). NVIDIA driver must support CUDA 12.8 (driver >= 570).
+#
+#   conda create -n deco_wm python=3.10 -y
+#   conda activate deco_wm
+#   pip install -r requirements.txt
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+
+numpy==2.2.6
+pandas==2.3.3
+scipy==1.15.3
+einops==0.8.1
+PyYAML==6.0.3
+tqdm==4.68.3
+Pillow==12.0.0
+matplotlib==3.10.9
+timm==1.0.27
+transformers==4.57.3
+sentencepiece==0.2.2
+huggingface-hub==0.36.0
+safetensors==0.8.0
+opencv-python-headless==4.12.0.88
+pyarrow==25.0.1
+h5py==3.16.0
+websockets==16.0
+
+# Tactile VQ-VAE training (encoder/tactile_vqvae) and contact-gate video export.
+accelerate==1.14.0
+wandb==0.24.2
+imageio==2.37.4
+imageio-ffmpeg==0.6.0
+
+# Optional: browser robot simulator (tools/robot_simulator).
+# playwright==1.61.0
+# After install: playwright install chromium
+
+# Not installed by this file:
+# - Tabero closed-loop eval (Isaac Lab 2.3 / Isaac Sim 5.1) and the LeRobot
+#   dataset loader use separate environments. Snapshots:
+#     eval/tabero/envs/environment-tabero-isaaclab23-isaacsim51.yml
+#     eval/tabero/envs/environment-tabero-lerobot.yml
+#     eval/tabero/envs/requirements-tabero-lerobot.txt
+# - On-robot deployment follows https://github.com/unitreerobotics/xr_teleoperate
+#   (teleimager, logging_mp, sshkeyboard, Dynamixel SDK).
+#
+# If OpenCV or offscreen rendering fails to import:
+#   sudo apt-get update && sudo apt-get install -y libgl1 libegl1 libglib2.0-0 ffmpeg
